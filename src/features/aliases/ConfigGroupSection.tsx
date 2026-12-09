@@ -13,20 +13,20 @@ export function ConfigGroupSection({ group, configs, allConfigs, groups, data, s
   groupDragging: boolean; groupOver: boolean;
   onSelect: (config: ConfigEntry) => void;
   onAssign: (change: ConfigGroupChange) => void;
-  onReorder: (order: string[], cancel: () => void, message: string) => void;
+  onReorder: (order: string[], cancel: () => void) => void;
   onRename: () => void; onDelete: () => void;
 }) {
   const { t } = useI18n();
-  const sortable = !disabled && !autoSort && configs.length > 1;
-  const drag = useDragSort(configs, (config) => config.id, sortable, (order, moved) => {
+  const sortable = !disabled && configs.length > 1;
+  const drag = useDragSort(configs, (config) => config.id, sortable, (order) => {
+    // 自动排序仍允许拖动；松手后清除临时顺序，恢复文件名排序且不覆盖已保存的手动顺序。
+    if (autoSort) { drag.cancel(); return; }
     const members = new Set(order);
     // 只替换命中搜索的卡片槽位，隐藏卡片及其他组保持原位，后端仍接收完整排列。
     const slots = allConfigs.filter((config) => members.has(config.id)).map((config) => config.id);
     const replacements = new Map(slots.map((id, index) => [id, order[index]]));
-    const config = configs.find((item) => item.id === moved);
-    if (!config) { drag.cancel(); return; }
-    onReorder(allConfigs.map((config) => replacements.get(config.id) ?? config.id), drag.cancel,
-      t("{filename} 已移至当前列表第 {position} 位。", { filename: fileName(config.path), position: order.indexOf(moved) + 1 }));
+    // 排序成功保持静默，仅由现有回滚入口报告失败。
+    onReorder(allConfigs.map((config) => replacements.get(config.id) ?? config.id), drag.cancel);
   }, { live: false, midpoint: true });
   const title = group?.name ?? t("未分组");
 
@@ -44,7 +44,7 @@ export function ConfigGroupSection({ group, configs, allConfigs, groups, data, s
       {drag.ordered.map((config) => <ConfigCard key={config.id} config={config} data={data}
         groups={groups} groupId={group?.id ?? ""} disabled={disabled} selected={selected === config.id}
         dragging={drag.dragging === config.id} over={drag.over === config.id}
-        after={drag.after} sortable={sortable}
+        after={drag.after} sortable={sortable && !autoSort}
         card={drag.card(config.id, () => onSelect(config))} onAssign={onAssign}
         onMove={(direction) => drag.moveBy(config.id, direction)} />)}
       {!configs.length && <p className="config-group-empty">{t(group

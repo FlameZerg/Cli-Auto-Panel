@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { CodeEditor } from "../../components/CodeEditor";
-import { InlineNotice } from "../../components/InlineNotice";
 import { MergePrioritySelect } from "./MergePrioritySelect";
 import { configFilename } from "./configNames";
 import { useMergePreview } from "../preview/useMergePreview";
@@ -69,7 +68,8 @@ export function CreateAliasForm({ kind, data, disabled, onSubmit, onDirty, onErr
         <label>{t("合并优先级")}<MergePrioritySelect value={mergePriority} disabled={disabled || !templateId}
           onChange={(value) => change(() => setMergePriority(value))} /></label>
       </div>
-      <InlineNotice messages={[t("将创建 {path}", { path: `${root}\\${filename}` })]} />
+      {/* 目标路径属于表单辅助信息，不进入警告和错误消息组件。 */}
+      <p className="file-path">{t("将创建 {path}", { path: `${root}\\${filename}` })}</p>
       <section className="copy-source">
         <h3>{t("从已有配置复制")}</h3>
         <select aria-label={t("选择已有文件")} value={sourceId} disabled={disabled || copying} onChange={(e) => setSourceId(e.target.value)}>

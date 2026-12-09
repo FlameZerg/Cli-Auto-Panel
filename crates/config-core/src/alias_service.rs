@@ -5,6 +5,7 @@ use crate::{
 };
 use std::path::Path;
 
+// 常规注册和移除只更新操作计划，不记录普通结果或生效范围说明。
 pub fn plan_profile(
     paths: &Paths, plan: &mut ApplyPlan, updated: &str,
 ) -> Result<()> {
@@ -13,7 +14,6 @@ pub fn plan_profile(
     let bytes = change.before.as_deref().ok_or("profile 原始快照缺失。")?;
     let text = Text::decode(&files::unpack(bytes)?, true)?;
     change.after = Some(files::pack(&text.encode_exact(updated)));
-    plan.notices.push("别名注册的变更对新开的 PowerShell 终端生效；不自动重载已有终端。".into());
     Ok(())
 }
 
@@ -37,13 +37,11 @@ pub fn create(
     }
     let command = format!("{prefix}-{name}");
     let updated = profile_editor::append(profile_text, ast,
-        &[(command.clone(), logical_path.to_string_lossy().into(), kind)])?;
+        &[(command, logical_path.to_string_lossy().into(), kind)])?;
     // 先发布配置，再注册入口，避免正常提交期间出现指向空文件的新命令。
     plan.files.push(primary);
     plan_profile(paths, plan, &updated)?;
     plan.files.sort_by_key(|f| f.path == paths.profile);
-    // 新建内容来自完整草稿及模板合并，不再暗示复制过程会过滤凭据。
-    plan.notices.push(format!("将新建并注册：{command}。配置内容以草稿及所选通用配置的合并结果为准。"));
     Ok(path)
 }
 
@@ -122,6 +120,5 @@ pub fn remove_alias(
     } else if entry.aliases.len() == 1 && entry.hash.is_none() {
         plan.after_state.bindings.retain(|b| b.config_id != entry.id);
     }
-    plan.notices.push(format!("仅移除入口 {name}，不会删除配置文件。"));
     Ok(())
 }

@@ -1,4 +1,7 @@
+import { useRef } from "react";
+import type { EditorView } from "@codemirror/view";
 import { CodeEditor } from "../../components/CodeEditor";
+import { EditorActions } from "../../components/EditorActions";
 import { InlineNotice } from "../../components/InlineNotice";
 import { MergePrioritySelect } from "./MergePrioritySelect";
 import { configName, configPath, fileName } from "./configNames";
@@ -16,6 +19,8 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
   onForget: () => void;
 }) {
   const { t } = useI18n();
+  // 引用连接当前文件编辑器，格式化和通用配置共用同一操作栏及撤销机制。
+  const editor = useRef<EditorView | null>(null);
   const templates = data.state.templates.filter((t) => t.kind === entry.kind);
   const selected = templates.find((t) => t.id === draft?.templateId);
   // 保留编辑器原文作为比较基线，实时预览后端将实际保存的合并结果。
@@ -58,10 +63,11 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
       </div>
       {/* 差异直接装饰唯一的原文编辑器，不再在其下方重复渲染完整代码。 */}
       <CodeEditor key={entry.id} kind={entry.kind} value={draft.content}
+        onReady={(view) => { editor.current = view; }}
         readOnly={disabled} onChange={(content) => onChange({ ...draft, content })}
         diff={showMergePreview ? merged : undefined} />
-      <div className="actions"><button className="primary" disabled={disabled || !draft.name.trim()} onClick={onSave}>{t("保存配置及绑定")}</button>
-        <button disabled={disabled || !draft.name.trim()} onClick={onPreview}>{t("查看合并差异")}</button></div>
+      <EditorActions editor={editor} kind={entry.kind} draft={draft} disabled={disabled}
+        onSave={onSave} onPreview={onPreview} />
     </>}
     <section className="file-actions">
       <h3>{t("别名与文件操作")}</h3>

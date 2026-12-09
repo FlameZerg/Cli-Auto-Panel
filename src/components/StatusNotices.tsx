@@ -1,9 +1,10 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { useI18n } from "../theme";
 
+// 全局消息入口仅允许警告和错误，禁止加入普通状态、进度或成功消息。
 export function StatusNotices({ summary, tone, children }: {
   summary: string;
-  tone: "notice" | "error" | "success";
+  tone: "warning" | "error";
   children: ReactNode;
 }) {
   const { t } = useI18n();
@@ -54,7 +55,7 @@ export function StatusNotices({ summary, tone, children }: {
       }}>
       <span role={tone === "error" ? "alert" : "status"}>{summary}</span>
     </summary>
-    <div className="status-detail" tabIndex={0} role="region" aria-label={t("操作与绑定提示")}>
+    <div className="status-detail" tabIndex={0} role="region" aria-label={t("警告与错误")}>
       {children}
     </div>
   </details>;

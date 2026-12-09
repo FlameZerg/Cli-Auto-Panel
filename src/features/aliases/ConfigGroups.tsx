@@ -13,7 +13,7 @@ export function ConfigGroups({ data, kind, configs, search, selected, disabled, 
   selected: string | null; disabled: boolean; autoSort: boolean; saving: boolean; error: string;
   onSelect: (config: ConfigEntry) => void;
   onChange: (change: ConfigGroupChange, onSaved?: () => void) => void;
-  onReorder: (order: string[], cancel: () => void, message: string) => void;
+  onReorder: (order: string[], cancel: () => void) => void;
   onReorderGroups: (order: string[], cancel: () => void) => void;
 }) {
   const { t } = useI18n();

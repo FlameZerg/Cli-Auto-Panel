@@ -36,8 +36,9 @@ pub(crate) fn relocate(
     remaining.sort_by_key(|change| change.path == paths.profile);
     plan.files = std::iter::once(created).chain(remaining).chain(std::iter::once(removed)).collect();
     plan.label = format!("重命名配置为「{filename}」并保存");
+    // 外部引用不会自动迁移，仅记录需要用户处理的风险警告。
     plan.notices.push(format!(
-        "配置迁移：{} → {}。同步更新相关命令入口与模板绑定；未经 profile 声明的外部引用需手动更新。",
+        "配置重命名后，未经 profile 声明的外部引用需手动更新：{} → {}。",
         entry.path, target.display(),
     ));
     Ok(())
