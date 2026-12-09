@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
 
-// 保留诊断原有换行，多条提示逐项展示。
-export function InlineNotice({ messages, tone = "notice", actions }: {
+// 仅展示警告和错误，禁止记录普通状态、进度或成功等不重要的消息；保留诊断换行并逐项展示。
+export function InlineNotice({ messages, tone = "warning", actions }: {
   messages: (string | null | undefined)[];
-  tone?: "notice" | "error" | "success";
+  tone?: "warning" | "error";
   actions?: ReactNode;
 }) {
   const items = [...new Set(messages.map((message) => message?.trim() ?? "").filter(Boolean))];

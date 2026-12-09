@@ -257,12 +257,11 @@ fn restore(plan: &mut ApplyPlan, backup: &ApplyPlan) -> Result<()> {
     }).collect();
     plan.layout_snapshot = backup.format_version == 1 || backup.layout_snapshot;
     plan.label = format!("恢复：{}", backup.label);
-    plan.notices.push("将撤销对应操作的配置、profile 和绑定状态；已有终端不会被重载。".into());
-    plan.notices.push(if plan.layout_snapshot {
-        "旧版全量布局按原恢复规则处理；此操作只有在布局未再修改时才能再次撤销。"
-    } else {
-        "保留后续布局调整；恢复已删除配置时，仅重新加入仍存在的原分组，否则归入未分组。"
-    }.into());
+    // 恢复只记录回滚风险与旧版布局限制，不记录普通操作说明。
+    plan.notices.push("恢复会撤销对应操作对配置文件、profile 和绑定状态的修改。".into());
+    if plan.layout_snapshot {
+        plan.notices.push("旧版全量布局按原恢复规则处理；此操作只有在布局未再修改时才能再次撤销。".into());
+    }
     Ok(())
 }
 
@@ -349,7 +348,6 @@ pub fn prepare(
             let filename = orphan.filename.as_deref().unwrap_or("原文件名不可用");
             plan.after_state.bindings.retain(|entry| entry.config_id != config_id || entry.template_id != template_id);
             plan.label = format!("移除失去入口的绑定（{filename}）");
-            plan.notices.push("只清理所选的通用配置绑定。".into());
         }
         Change::ImportConfig { path, kind } => {
             let resolved = discovery::managed_path(paths, Path::new(&path), kind)?;

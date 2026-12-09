@@ -25,7 +25,6 @@
   --path-text: var(--color-secondary);
   --notice-bg: #fbf3e5; --notice-border: #e6d1ad; --notice-text: #886013;
   --error-border: var(--color-danger); --error-bg: var(--color-danger-background); --error-text: var(--color-danger);
-  --success-border: #bfe3d4; --success-bg: #e9f7f1; --success-text: #1e6e50;
   --box-border: var(--color-border); --draft-text: var(--color-favorite);
   --welcome-label-border: var(--color-border); --welcome-label-bg: var(--color-muted-surface); --welcome-label-text: var(--color-content);
   --welcome-heading: var(--color-text); --welcome-text: var(--color-secondary);
@@ -51,7 +50,6 @@
   --status-synced-text: #9ecdbd; --status-synced-bg: #233c32;
   --status-warn-text: #edc370; --status-warn-bg: #403426;
   --notice-bg: #403426; --notice-border: #886013; --notice-text: #edc370;
-  --success-border: #315247; --success-bg: #233c32; --success-text: #9ecdbd;
   --code-property: #8cc8ff; --code-string: #a5d6a7; --code-number: #f2c078; --code-literal: #c4b5fd;
   --code-comment: #b4b4b4; --code-punctuation: #ececec; --code-invalid: #ffaaa0;
   --diff-remove-bg: #3c2028; --diff-remove-text: #ffb4bd; --diff-add-bg: #16372a; --diff-add-text: #a3e6bb;
@@ -207,7 +205,6 @@ ul.inline-notice-text { padding-inline-start: 1.3em; }
 .inline-notice-text li + li { margin-block-start: 4px; }
 .inline-notice > button { flex-shrink: 0; padding: 2px 8px; font-size: 10px; line-height: 20px; }
 .inline-notice-error { border-color: var(--error-border); background: var(--error-bg); color: var(--error-text); }
-.inline-notice-success { border-color: var(--success-border); background: var(--success-bg); color: var(--success-text); }
 .binding-warning { position: relative; min-width: 0; padding: 5px 10px; border: 1px solid var(--notice-border); border-radius: 6px; color: var(--notice-text); background: var(--notice-bg); font-size: 12px; overflow-wrap: anywhere; }
 .binding-warning summary { padding-block: 3px; padding-inline-end: 4.5rem; font-weight: 600; }
 .binding-warning-close { position: absolute; inset-block-start: 5px; inset-inline-end: 8px; padding: 3px 8px; }

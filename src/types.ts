@@ -89,6 +89,7 @@ export interface LayoutOutcome {
 export interface Document {
   content: string;
   hash: string;
+  // 仅传递警告和错误，禁止加入普通状态、进度或成功消息。
   notices: string[];
 }
 
@@ -96,6 +97,7 @@ export interface Preview {
   id: string;
   label: string;
   files: { path: string; action: string; before: string; after: string }[];
+  // 与后端计划共用警告和错误清单，不记录普通操作结果。
   notices: string[];
 }
 

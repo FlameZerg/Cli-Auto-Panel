@@ -56,15 +56,14 @@ export function App() {
   const openedConfig = useRef<ConfigDraft | null>(null);
   const [configReading, setConfigReading] = useState(false);
   const [dirty, setDirty] = useState(false);
-  // 空字符串表示静默忙碌，null 表示操作已结束。
-  const [busy, setBusy] = useState<string | null>(null);
+  // 忙碌状态仅控制交互，不生成普通进度消息。
+  const [isBusy, setBusy] = useState(true);
   // 列表元数据静默保存时仍需锁定交互，防止与编辑器写入共用同一个后端计划。
   const [organizing, setOrganizing] = useState(false);
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
   const refreshButton = useRef<HTMLButtonElement>(null);
-  // 普通保存不打开预览，但仍展示后端生成的操作范围与兼容性提示。
-  const [operationNotices, setOperationNotices] = useState<string[]>([]);
+  // 此处仅含警告和错误消息，禁止记录普通状态、进度或成功等不重要的消息。
+  const [operationWarnings, setOperationWarnings] = useState<string[]>([]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [preparedChange, setPreparedChange] = useState<Change | null>(null);
   // 差异编辑同步记入引用，点击保存时始终使用最后一次输入。
@@ -79,10 +78,9 @@ export function App() {
 
   useEffect(() => {
     let live = true;
-    setBusy("读取本地配置清单…");
     api.bootstrap().then((result) => { if (live) setData(result); })
       .catch((failure) => { if (live) setError(String(failure)); })
-      .finally(() => { if (live) { busyRef.current = false; setBusy(null); } });
+      .finally(() => { if (live) { busyRef.current = false; setBusy(false); } });
     return () => { live = false; };
   }, []);
 
@@ -112,7 +110,6 @@ export function App() {
     return () => { live = false; void unlisten.then((dispose) => dispose()); };
   }, [t]);
 
-  const isBusy = busy !== null;
   const disabled = !data || isBusy || organizing || !!data.pendingRecovery;
   const entry = data?.inventory.configs.find((c) => c.id === selected);
   // 模板顺序属于布局，不能通过重排业务正文制造完整配置备份。
@@ -141,24 +138,23 @@ export function App() {
   const inventoryWarnings = (data?.inventory.warnings ?? []).filter((warning) => !dismissed.has(warning.id));
   const visibleOrphans = (data?.orphanedBindings ?? []).filter((binding) => !dismissed.has(bindingWarningId(binding)));
   const preferenceWarning = prefs.storageError && !dismissed.has(preferenceWarningId);
-  const canDismissStatus = !!(error || message || operationNotices.length || inventoryWarnings.length || preferenceWarning);
+  const canDismissStatus = !!(error || operationWarnings.length || inventoryWarnings.length || preferenceWarning);
   const statusMessages = [
     data?.pendingRecovery ? t("检测到未完成的写入，请先检查并恢复。") : "",
-    error, busy === "读取本地配置清单…" ? t("读取本地配置清单…") : busy, message,
+    error,
     preferenceWarning ? t("偏好设置无法保存，下次启动可能不会保留。") : "",
     dismissStorageError ? t("无法保存或读取提示关闭记录，关闭选择可能无法跨启动保留。") : "",
-    ...operationNotices, ...inventoryWarnings.map((warning) => warning.message),
+    ...operationWarnings, ...inventoryWarnings.map((warning) => warning.message),
   ];
   const orphanSummary = visibleOrphans.length ? t("失去入口的配置文件（{count} 份绑定）", { count: visibleOrphans.length }) : "";
   const statusSummary = [statusMessages.find(Boolean), orphanSummary].filter(Boolean).join(" · ");
-  const statusTone = error || data?.pendingRecovery || preferenceWarning || dismissStorageError ? "error"
-    : operationNotices.length || inventoryWarnings.length || visibleOrphans.length ? "notice" : "success";
+  const statusTone = error || data?.pendingRecovery || preferenceWarning || dismissStorageError ? "error" : "warning";
 
   function dismissStatus() {
     const ids = inventoryWarnings.map((warning) => warning.id);
     if (preferenceWarning) ids.push(preferenceWarningId);
     dismiss(ids);
-    setError(""); setMessage(""); setOperationNotices([]);
+    setError(""); setOperationWarnings([]);
     refreshButton.current?.focus();
   }
 
@@ -169,16 +165,16 @@ export function App() {
   const templateDrag = useDragSort(templates, (t) => t.id, dragEnabled,
     (order) => applyChange({ type: "reorderTemplates", kind, order }, false, templateDrag.cancel));
 
-  async function perform(label: string, action: () => Promise<void>, writesFiles = false, showBusy = true) {
+  async function perform(action: () => Promise<void>, writesFiles = false, showBusy = true) {
     if (busyRef.current || closingRef.current) return;
     busyRef.current = true;
     writingRef.current = writesFiles;
-    if (showBusy) setBusy(label);
-    setError(""); setMessage(""); setOperationNotices([]);
+    if (showBusy) setBusy(true);
+    setError(""); setOperationWarnings([]);
     try { await action(); } catch (failure) { setError(String(failure)); }
     finally {
       writingRef.current = false; busyRef.current = false;
-      if (showBusy) setBusy(null);
+      if (showBusy) setBusy(false);
     }
   }
 
@@ -189,7 +185,7 @@ export function App() {
 
   function openTemplate(draft: TemplateDraft) {
     setTemplateDraft(draft); setSelected(null); setPage("template"); setDirty(!draft.id);
-    setError(""); setMessage(""); setOperationNotices([]);
+    setError(""); setOperationWarnings([]);
   }
 
   async function loadEntry(target: ConfigEntry, current: Bootstrap) {
@@ -208,7 +204,7 @@ export function App() {
 
   function chooseEntry(target: ConfigEntry) {
     if (!data || busyRef.current || closingRef.current) return;
-    void perform(t("读取配置文件…"), async () => {
+    void perform(async () => {
       setConfigReading(!target.error);
       try { await loadEntry(target, data); }
       catch (failure) {
@@ -227,7 +223,7 @@ export function App() {
 
   function showUnchanged(notices: string[]) {
     clearPreview();
-    setMessage(t("本次操作没有产生变更。")); setOperationNotices(notices);
+    setOperationWarnings(notices);
   }
 
   function clearPreview() {
@@ -242,7 +238,7 @@ export function App() {
     if (change.type === "reorderTemplates" || change.type === "reorderConfigs"
       || change.type === "reorderConfigGroups"
       || change.type === "saveConfigGroup" || change.type === "deleteConfigGroup" || change.type === "assignConfigGroup") {
-      void perform(t("保存列表布局…"), async () => {
+      void perform(async () => {
         setOrganizing(true);
         try {
           const result = await api.updateLayout(data.state.revision, data.state.layoutRevision ?? 0, change);
@@ -262,7 +258,7 @@ export function App() {
       return;
     }
     // 普通保存直接提交；查看差异和需确认的删除操作先展示计划。
-    void perform(previewOnly ? "" : t("执行配置操作…"), async () => {
+    void perform(async () => {
       const result = await api.prepare(data.state.revision, change, data.state.layoutRevision ?? 0);
       if (!("id" in result)) { showUnchanged(result.notices); return; }
       if (previewOnly) {
@@ -295,8 +291,8 @@ export function App() {
         // 已提交但刷新失败：停用后续修改，保留明确回执，不将操作重新提交。
         setData(null); clearPreview();
         if (change.type !== "removeOrphanedBinding") setDirty(false);
-        setMessage(t("操作已落盘：{label}。请刷新清单，无需重复保存。", { label: plan.label }));
-        setError([outcome.refreshError, ...warnings].filter(Boolean).join("；"));
+        setError([t("操作已落盘，但未能获取最新清单。请刷新清单，无需重复保存。"), outcome.refreshError].filter(Boolean).join("；"));
+        setOperationWarnings([...plan.notices, ...warnings]);
         return;
       }
       result = outcome.snapshot;
@@ -331,10 +327,7 @@ export function App() {
       // 手动重载入口已移除，读取失败统一指向现有的清单刷新入口。
       throw new Error(t("操作已落盘，但编辑内容读取失败：{error}。请刷新清单，无需重复提交。", { error: String(failure) }));
     } finally {
-      setMessage(warnings.length
-        ? t("操作已落盘，但存在待处理事项：{warnings}", { warnings: warnings.join("；") })
-        : change.type === "saveTemplate" ? plan.label : t("已保存。"));
-      setOperationNotices(plan.notices);
+      setOperationWarnings([...plan.notices, ...warnings]);
     }
   }
 
@@ -342,7 +335,7 @@ export function App() {
     if (!data || !preview || !preparedChange || busyRef.current) return;
     const edited = editedPreviewChange.current;
     const change = edited ?? preparedChange;
-    await perform(t("提交并校验配置…"), async () => {
+    await perform(async () => {
       // 差异编辑沿用原哈希和版本，点保存时重建写入计划并立即提交。
       const plan = edited ? await api.prepare(data.state.revision, change, data.state.layoutRevision ?? 0) : preview;
       if (!("id" in plan)) { showUnchanged(plan.notices); return; }
@@ -366,12 +359,11 @@ export function App() {
   }
 
   function recover() {
-    void perform(t("检查并恢复未完成操作…"), async () => {
+    void perform(async () => {
       try {
         const result = await api.recover();
         setData(result); setDirty(false); setSelected(null); setPage("welcome");
         setConfigDraft(null); setTemplateDraft(null);
-        setMessage(t("未完成操作已处理。"));
       } catch (failure) {
         return refreshAfterFailure(failure);
       }
@@ -393,14 +385,14 @@ export function App() {
   }
 
   function refresh() {
-    navigate(() => { void perform(t("刷新文件与绑定状态…"), async () => {
+    navigate(() => { void perform(async () => {
       const result = await api.bootstrap(); setData(result); setPage("welcome");
-      setSelected(null); setConfigDraft(null); setTemplateDraft(null); setMessage(t("已重新读取文件及 profile。"));
+      setSelected(null); setConfigDraft(null); setTemplateDraft(null);
     }); });
   }
 
   const resetPage = (next: Page) => {
-    setPage(next); setSelected(null); setDirty(false); setError(""); setMessage(""); setOperationNotices([]);
+    setPage(next); setSelected(null); setDirty(false); setError(""); setOperationWarnings([]);
   };
   function closePreview() {
     if (busyRef.current) return;
@@ -457,9 +449,6 @@ export function App() {
                   disabled={disabled} onClick={() => setAutoSortConfigs((current) => !current)}>
                   <Icon name="sort" size={16} />
                 </button>
-                <span className="visually-hidden" role="status">
-                  {t(autoSortConfigs ? "列表按文件名排列。" : "列表使用手动顺序。")}
-                </span>
               </div>
             </div>
             <input className="search" aria-label={t("搜索别名或文件")} value={search} placeholder={t("搜索别名或文件…")} onChange={(e) => setSearch(e.target.value)} />
@@ -468,8 +457,7 @@ export function App() {
               saving={organizing} error={error}
               onSelect={chooseEntry} onChange={(change, onSaved) => applyChange(change, false, undefined, onSaved)}
               onReorderGroups={(order, cancel) => applyChange({ type: "reorderConfigGroups", kind, order }, false, cancel)}
-              onReorder={(order, cancel, status) => applyChange({ type: "reorderConfigs", order }, false, cancel,
-                () => setMessage(status))} />
+              onReorder={(order, cancel) => applyChange({ type: "reorderConfigs", order }, false, cancel)} />
           </section>
           <section className="editor-column" aria-busy={configReading} {...(configReading ? { inert: "" } : {})}>
             <ModuleBoundary key={page}><Suspense fallback={<p className="empty-small" role="status">{t("编辑器加载中…")}</p>}>
@@ -499,7 +487,6 @@ export function App() {
             {page === "import" && <ImportForm key={`import-${kind}`} kind={kind} data={data} disabled={disabled}
               onSubmit={applyChange} onDirty={() => setDirty(true)} />}
             {page === "history" && <div className="form-section"><h2>{t("备份与恢复")}</h2>
-              <InlineNotice messages={[t("最多保留 20 条配置备份；恢复前检查外部改动，排序及分组独立保存。")]} />
               <p className="file-path" title={data.dataPath}>{data.dataPath}</p>
               <InlineNotice tone="error" messages={[data.historyError]} />
               {!data.historyError && data.history.map((history) => <div className="history-row" key={history.id}><div><strong>{history.label}</strong>

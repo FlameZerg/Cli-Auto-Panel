@@ -262,6 +262,7 @@ pub struct ApplyPlan {
     // 旧版全量布局撤销不能冒充可与后续布局安全合并的新格式操作。
     #[serde(default, skip_serializing_if = "is_false")]
     pub layout_snapshot: bool,
+    // 仅记录警告和错误，禁止记录普通状态、进度或成功等不重要的消息。
     pub notices: Vec<String>,
 }
 
@@ -282,6 +283,7 @@ pub struct Preview {
     pub id: String,
     pub label: String,
     pub files: Vec<PreviewFile>,
+    // 预览只传递计划中的警告和错误，不附加普通操作消息。
     pub notices: Vec<String>,
 }
 
