@@ -33,3 +33,4 @@ backups/
 *.zip
 *.7z
 .coderabbit.yaml
+AGENTS.md

@@ -7,6 +7,7 @@ import { editorSetup, type EditorLanguage } from "./editorSetup";
 import { editorTheme } from "./editorTheme";
 import { buildLineDiff } from "../features/preview/lineDiff";
 import { createInlineDiffDecorations, inlineDiffField, setInlineDiff } from "../features/preview/inlineDiff";
+import type { LineActions } from "../features/preview/priorityHint";
 import { refreshSearchLanguage, searchPhrases } from "./editorSearch";
 
 const noExtensions: Extension = [];
@@ -22,6 +23,7 @@ interface Props {
   onUpdate?: (update: ViewUpdate) => void;
   diff?: {
     after: string | null;
+    lineActions?: LineActions;
     loading: boolean;
     error: string;
   };
@@ -114,7 +116,8 @@ export function CodeEditor({ value, kind, onChange, readOnly = false, label,
     view.current?.dispatch({ effects: themeCompartment.current.reconfigure(editorTheme(dark)) });
   }, [dark, kind]);
 
-  useEffect(() => {
+  // 扩展与正文同步更新，避免预览错位。
+  useLayoutEffect(() => {
     view.current?.dispatch({ effects: extraCompartment.current.reconfigure(extensions) });
   }, [extensions, kind]);
 
@@ -130,22 +133,22 @@ export function CodeEditor({ value, kind, onChange, readOnly = false, label,
     });
   }, [readOnly, kind]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = view.current;
-    if (editor && value !== editor.state.doc.toString()) {
+    if (editor && !editor.state.doc.eq(editor.state.toText(value))) {
       syncing.current = true;
       try { editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } }); }
       finally { syncing.current = false; }
     }
   }, [value, kind]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
     // 按编辑器规范化后的文本核对基线，兼容 Windows CRLF，且不把预览行写入文档。
     const lines = editor.state.doc.eq(editor.state.toText(value)) ? result.lines : null;
-    editor.dispatch({ effects: setInlineDiff.of(createInlineDiffDecorations(editor.state, lines ?? [], t)) });
-  }, [value, result.lines, kind, t, dark]);
+    editor.dispatch({ effects: setInlineDiff.of(createInlineDiffDecorations(editor.state, lines ?? [], t, diff?.lineActions)) });
+  }, [value, result.lines, diff?.lineActions, kind, t, dark]);
 
   return <div className="code-editor-shell" aria-busy={diff?.loading}>
     {/* 移除共享配置说明栏，仅在差异运算真实失败时保留错误。 */}

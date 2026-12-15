@@ -14,6 +14,7 @@ pub mod model;
 mod planner;
 mod powershell;
 mod profile_editor;
+mod preview_fields;
 mod rename_service;
 mod repository;
 mod state;
@@ -140,16 +141,38 @@ impl Engine {
     // 只读预览采用草稿优先级，与保存共用三方合并；取消应用直接返回原文。
     pub fn preview_merge(
         &self, kind: Kind, content: &str, template: Option<&str>, config_id: Option<&str>,
-        merge_priority: MergePriority,
-    ) -> Result<String> {
+        template_id: Option<&str>, merge_priority: MergePriority, priority_overrides: Option<&[PriorityOverride]>,
+        original_content: Option<&str>,
+    ) -> Result<MergePreview> {
         let state = self.store.load()?;
         let binding = config_id.and_then(|id| state.bindings.iter().find(|b| b.config_id == id));
-        if let Some(binding) = binding {
-            if state.templates.iter().any(|t| t.id == binding.template_id && t.kind != kind) {
+        if let Some(id) = template_id {
+            let selected = state.templates.iter().find(|template| template.id == id).ok_or("通用配置不存在。")?;
+            if selected.kind != kind { return Err("不能跨 Codex / Claude 预览通用配置。".into()); }
+            if template != Some(selected.content.as_str()) {
+                return Err("通用配置已变化，请刷新后重新预览。".into());
+            }
+        } else if let Some(old) = binding {
+            if state.templates.iter().any(|t| t.id == old.template_id && t.kind != kind) {
                 return Err("不能跨 Codex / Claude 预览通用配置。".into());
             }
         }
-        planner::merge_config(kind, content, binding, template, merge_priority).map(|(output, _)| output)
+        // 旧版预览只传正文，确认与原绑定的通用配置完全一致时才沿用其规则。
+        let selected_id = template_id.or_else(|| {
+            let old = binding?;
+            state.templates.iter().find(|t| t.id == old.template_id && Some(t.content.as_str()) == template)
+                .map(|t| t.id.as_str())
+        });
+        let rules = planner::draft_rules(binding, selected_id, priority_overrides);
+        // 打开时的原文只用于识别本轮编辑，三方合并仍使用绑定中已应用的通用配置。
+        let original = original_content.filter(|old| merge_priority == MergePriority::Template && *old != content);
+        let mut fields = preview_fields::PreviewFields { original, ..Default::default() };
+        let (after, _, priority_overrides) = planner::merge_config(kind, content, binding, template, merge_priority, rules, Some(&mut fields))
+            .map_err(|error| match binding.and_then(|b| b.config_path.as_ref()) {
+                Some(path) => format!("{path}：{error}"),
+                None => error,
+            })?;
+        Ok(MergePreview { after, locations: fields.locations, priority_overrides, overwritten_paths: fields.overwritten_paths })
     }
 
     pub fn prepare(&mut self, request: ChangeRequest) -> Result<Preparation> {
@@ -265,7 +288,8 @@ impl Engine {
                 before: old.content.clone(), after: String::new(),
             });
         }
-        Ok(Preview { id: plan.id.clone(), label: plan.label.clone(), files, notices: plan.notices.clone() })
+        let priority_changes = merge_policy::priority_changes(plan);
+        Ok(Preview { id: plan.id.clone(), label: plan.label.clone(), files, priority_changes, notices: plan.notices.clone() })
     }
 
     fn preview_text(&self, encoded: &str, path: &Path) -> Result<String> {

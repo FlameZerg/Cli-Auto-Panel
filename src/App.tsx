@@ -11,6 +11,7 @@ import { ConfigGroups } from "./features/aliases/ConfigGroups";
 import { ImportForm } from "./features/aliases/ImportForm";
 import { OrphanedBindings } from "./features/common-config/OrphanedBindings";
 import { configMatches, configName, configPath, fileName } from "./features/aliases/configNames";
+import { noRules, sameFieldPriorities } from "./features/aliases/fieldPriority";
 import { previewEditor } from "./features/preview/previewEditing";
 import { useTheme } from "./theme";
 import { Sidebar } from "./components/Sidebar";
@@ -31,8 +32,10 @@ async function readDraft(target: ConfigEntry, current: Bootstrap): Promise<Confi
   const document = await api.readConfig(target.id);
   const binding = current.state.bindings.find((b) => b.configId === target.id);
   return { name: configName(target), content: document.content, hash: document.hash,
+    originalContent: document.notices.length ? null : document.content,
     notices: document.notices, templateId: binding?.templateId || null,
-    mergePriority: binding?.mergePriority ?? "current" };
+    mergePriority: binding?.mergePriority ?? "current",
+    priorityOverrides: binding?.priorityOverrides ?? noRules, prioritiesByTemplate: new Map() };
 }
 
 // 首页只加载清单与导航；CodeMirror 和差异算法在首次进入编辑或预览时加载。
@@ -218,7 +221,8 @@ export function App() {
     const saved = openedConfig.current;
     setConfigDraft(draft);
     setDirty(!saved || draft.name !== saved.name || draft.content.replace(/\r\n/g, "\n") !== saved.content.replace(/\r\n/g, "\n")
-      || draft.templateId !== saved.templateId || draft.mergePriority !== saved.mergePriority);
+      || draft.templateId !== saved.templateId || (!!draft.templateId && draft.mergePriority !== saved.mergePriority)
+      || !sameFieldPriorities(draft.priorityOverrides, saved.priorityOverrides));
   }
 
   function showUnchanged(notices: string[]) {
@@ -334,7 +338,10 @@ export function App() {
   async function commit() {
     if (!data || !preview || !preparedChange || busyRef.current) return;
     const edited = editedPreviewChange.current;
-    const change = edited ?? preparedChange;
+    // 差异窗口内继续编辑也可能恢复通用值。重建计划时沿用草稿最新规则和原请求哈希。
+    const change = edited?.type === "saveConfig" && configDraft && selected === edited.id
+      ? { ...edited, priorityOverrides: configDraft.priorityOverrides }
+      : edited ?? preparedChange;
     await perform(async () => {
       // 差异编辑沿用原哈希和版本，点保存时重建写入计划并立即提交。
       const plan = edited ? await api.prepare(data.state.revision, change, data.state.layoutRevision ?? 0) : preview;
@@ -381,7 +388,7 @@ export function App() {
   function saveConfig(previewOnly = false) {
     if (entry && configDraft) applyChange({ type: "saveConfig", id: entry.id, name: configDraft.name, content: configDraft.content,
       templateId: configDraft.templateId, mergePriority: configDraft.mergePriority,
-      expectedHash: configDraft.hash }, previewOnly);
+      priorityOverrides: configDraft.priorityOverrides, expectedHash: configDraft.hash }, previewOnly);
   }
 
   function refresh() {

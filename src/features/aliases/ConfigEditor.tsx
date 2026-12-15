@@ -1,9 +1,9 @@
-import { useRef } from "react";
-import type { EditorView } from "@codemirror/view";
 import { CodeEditor } from "../../components/CodeEditor";
 import { EditorActions } from "../../components/EditorActions";
 import { InlineNotice } from "../../components/InlineNotice";
 import { MergePrioritySelect } from "./MergePrioritySelect";
+import { useFieldPriority } from "./FieldPriorityControl";
+import { noRules, switchTemplate } from "./fieldPriority";
 import { configName, configPath, fileName } from "./configNames";
 import { useMergePreview } from "../preview/useMergePreview";
 import type { Bootstrap, ConfigDraft, ConfigEntry } from "../../types";
@@ -19,16 +19,21 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
   onForget: () => void;
 }) {
   const { t } = useI18n();
-  // 引用连接当前文件编辑器，格式化和通用配置共用同一操作栏及撤销机制。
-  const editor = useRef<EditorView | null>(null);
-  const templates = data.state.templates.filter((t) => t.kind === entry.kind);
-  const selected = templates.find((t) => t.id === draft?.templateId);
-  // 保留编辑器原文作为比较基线，实时预览后端将实际保存的合并结果。
-  const showMergePreview = !!draft?.templateId;
+  const templates = data.state.templates.filter((template) => template.kind === entry.kind);
+  const selected = templates.find((template) => template.id === draft?.templateId);
+  const mergePriority = draft?.mergePriority ?? "current";
+  const priorityOverrides = draft?.priorityOverrides ?? noRules;
+  // 用本次打开的正文识别用户编辑，切换绑定产生的已有差异无需提示。
   const merged = useMergePreview({
     kind: entry.kind, content: draft?.content ?? "", template: selected?.content ?? null,
-    mergePriority: draft?.mergePriority ?? "current",
-    configId: entry.id, revision: data.state.revision, enabled: showMergePreview,
+    originalContent: draft?.originalContent ?? null,
+    templateId: selected?.id ?? null, configId: entry.id, mergePriority, priorityOverrides,
+    revision: data.state.revision,
+  });
+  const priority = useFieldPriority({
+    locations: merged.locations, overwrittenPaths: merged.overwrittenPaths, activeRules: merged.activeRules,
+    rules: priorityOverrides, fallback: mergePriority, disabled: disabled || !selected,
+    onChange: (rules) => { if (draft) onChange({ ...draft, priorityOverrides: rules }); },
   });
   const filename = draft && fileName(configPath(entry, draft.name));
   const rename = !!draft && draft.name !== configName(entry);
@@ -49,24 +54,24 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
       <p className="field-hint muted" title={filenameHint}>{filenameHint}</p>
       <div className="binding-row">
         <label className="check"><input type="checkbox" checked={!!draft.templateId} disabled={disabled || !templates.length}
-          onChange={(e) => onChange({ ...draft, templateId: e.target.checked ? templates[0]?.id || null : null,
-            mergePriority: e.target.checked ? "template" : draft.mergePriority })} />{t("应用通用配置")}</label>
+          onChange={(e) => onChange({ ...draft, ...switchTemplate(draft, e.target.checked ? templates[0].id : null) })} />{t("应用通用配置")}</label>
         <select aria-label={t("选择通用配置")} value={draft.templateId || ""} disabled={disabled}
-          onChange={(e) => onChange({ ...draft, templateId: e.target.value || null,
-            mergePriority: e.target.value ? "template" : draft.mergePriority })}>
+          onChange={(e) => onChange({ ...draft, ...switchTemplate(draft, e.target.value || null) })}>
           {/* 选择项只显示通用配置名称，不展示内部同步版本。 */}
           <option value="">{t("不应用通用配置")}</option>{templates.map((template) => <option value={template.id} key={template.id}>{template.name}</option>)}
         </select>
         {/* 新选择绑定默认应用通用值，持续同步由绑定开关控制。 */}
-        <MergePrioritySelect value={draft.mergePriority} disabled={disabled || !draft.templateId}
+        <MergePrioritySelect value={draft.mergePriority} disabled={disabled || !draft.templateId} onManage={priority.open}
+          ruleCount={priorityOverrides.length}
           onChange={(mergePriority) => onChange({ ...draft, mergePriority })} />
+        {priority.control}
       </div>
       {/* 差异直接装饰唯一的原文编辑器，不再在其下方重复渲染完整代码。 */}
       <CodeEditor key={entry.id} kind={entry.kind} value={draft.content}
-        onReady={(view) => { editor.current = view; }}
-        readOnly={disabled} onChange={(content) => onChange({ ...draft, content })}
-        diff={showMergePreview ? merged : undefined} />
-      <EditorActions editor={editor} kind={entry.kind} draft={draft} disabled={disabled}
+        onReady={(view) => { priority.editor.current = view; }}
+        readOnly={disabled} onChange={(content) => onChange({ ...draft, content, originalContent: merged.originalContent })}
+        diff={selected ? { ...merged, lineActions: priority.lineActions } : undefined} />
+      <EditorActions editor={priority.editor} kind={entry.kind} draft={draft} disabled={disabled}
         onSave={onSave} onPreview={onPreview} />
     </>}
     <section className="file-actions">

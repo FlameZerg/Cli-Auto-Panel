@@ -1,6 +1,7 @@
 import { StateEffect, StateField, type EditorState, type Range } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
 import type { DiffLine } from "./lineDiff";
+import { priorityHints, type LineActions, type PriorityHint } from "./priorityHint";
 import type { Translator } from "../../locales";
 
 export const setInlineDiff = StateEffect.define<DecorationSet>();
@@ -18,20 +19,23 @@ export const inlineDiffField = StateField.define<DecorationSet>({
 });
 
 class AddedLinesWidget extends WidgetType {
-  constructor(readonly lines: readonly DiffLine[], readonly t: Translator) { super(); }
+  constructor(readonly lines: readonly DiffLine[], readonly t: Translator,
+    readonly hints?: ReadonlyMap<DiffLine, PriorityHint>) { super(); }
 
   eq(other: AddedLinesWidget) {
-    return this.t === other.t && this.lines.length === other.lines.length && this.lines.every((line, index) => {
+    return this.hints === other.hints && this.t === other.t && this.lines.length === other.lines.length && this.lines.every((line, index) => {
       const next = other.lines[index];
       return line.text === next.text && line.afterLine === next.afterLine && line.noNewline === next.noNewline;
     });
   }
 
-  toDOM() {
+  toDOM(view: EditorView) {
     const block = document.createElement("div");
     block.className = "cm-diff-added-block";
     block.contentEditable = "false";
     for (const line of this.lines) {
+      const hint = this.hints?.get(line);
+      if (hint) block.append(hint.toDOM(view));
       const row = document.createElement("div");
       row.className = "cm-diff-added-line";
       // 无障碍说明放在行上，不再为加号创建占据正文宽度的独立列。
@@ -53,8 +57,9 @@ class AddedLinesWidget extends WidgetType {
   }
 }
 
-export function createInlineDiffDecorations(state: EditorState, lines: readonly DiffLine[], t: Translator): DecorationSet {
+export function createInlineDiffDecorations(state: EditorState, lines: readonly DiffLine[], t: Translator, actions?: LineActions): DecorationSet {
   const ranges: Range<Decoration>[] = [];
+  const hints = actions ? priorityHints(lines, actions, t) : undefined;
   let nextBeforeLine = 1;
   for (let index = 0; index < lines.length;) {
     const line = lines[index];
@@ -65,17 +70,20 @@ export function createInlineDiffDecorations(state: EditorState, lines: readonly 
       const beforeLine = nextBeforeLine <= state.doc.lines;
       const position = beforeLine ? state.doc.line(nextBeforeLine).from : state.doc.length;
       ranges.push(Decoration.widget({
-        widget: new AddedLinesWidget(lines.slice(start, index), t), block: true, side: beforeLine ? -1 : 1,
+        widget: new AddedLinesWidget(lines.slice(start, index), t, hints), block: true, side: beforeLine ? -2 : 1,
       }).range(position));
       continue;
     }
     if (line.kind === "remove") {
+      const position = state.doc.line(nextBeforeLine).from;
+      const hint = hints?.get(line);
+      if (hint) ranges.push(Decoration.widget({ widget: hint, block: true, side: -1 }).range(position));
       ranges.push(Decoration.line({ attributes: {
         class: "cm-diff-removed-line",
         "data-no-newline": String(line.noNewline),
         "data-newline-label": t(" ↵（末行无换行）"),
         title: t("合并后删除的原文") + (line.noNewline ? t(" ↵（末行无换行）") : ""),
-      } }).range(state.doc.line(nextBeforeLine).from));
+      } }).range(position));
     }
     nextBeforeLine += 1;
     index += 1;

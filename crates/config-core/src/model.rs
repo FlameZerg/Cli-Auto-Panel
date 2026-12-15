@@ -23,6 +23,13 @@ impl MergePriority {
     fn is_current(&self) -> bool { *self == Self::Current }
 }
 
+// 显式记录用户选择的来源，文件默认值变化时仍独立生效。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PriorityOverride {
+    pub path: Vec<String>,
+    pub priority: MergePriority,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Template {
@@ -50,6 +57,9 @@ pub struct Binding {
     // 当前优先保护本地修改与删除；通用优先重新计算，缺省兼容旧数据库与历史备份。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<Vec<String>>,
+    // 与自动保护记录分开保存，空列表兼容历史快照。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_overrides: Vec<PriorityOverride>,
 }
 
 // 分组只组织同一产品下的配置卡片，不参与模板绑定或真实文件布局。
@@ -179,6 +189,8 @@ pub enum Change {
         // 旧请求未指定优先级时沿用原有的当前配置优先行为。
         #[serde(default)]
         merge_priority: MergePriority,
+        // 缺省沿用同一绑定的规则，显式空列表清空规则。
+        priority_overrides: Option<Vec<PriorityOverride>>,
         expected_hash: String,
     },
     CreateAlias {
@@ -188,6 +200,7 @@ pub enum Change {
         template_id: Option<String>,
         #[serde(default)]
         merge_priority: MergePriority,
+        priority_overrides: Option<Vec<PriorityOverride>>,
     },
     RemoveAlias { name: String },
     DeleteConfig { id: String, expected_hash: String },
@@ -268,6 +281,44 @@ pub struct ApplyPlan {
 
 fn legacy_plan_version() -> u32 { 1 }
 
+// 位置只在本次预览中有效，路径使用解析后的完整键段。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldLocation {
+    pub path: Vec<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    // 列按 CodeMirror 的 UTF-16 码元计数，区分同一行中的多个键。
+    pub start_column: usize,
+    pub array: bool,
+}
+
+#[derive(Default, Serialize)]
+pub struct FieldLocations {
+    pub current: Vec<FieldLocation>,
+    pub template: Vec<FieldLocation>,
+    pub after: Vec<FieldLocation>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreview {
+    pub after: String,
+    pub locations: Option<FieldLocations>,
+    // 草稿同步清理已与通用值相同的当前优先规则。
+    pub priority_overrides: Vec<PriorityOverride>,
+    // 仅传回本次用户修改且将被通用配置覆盖的键段，不在绑定中保存临时位置。
+    pub overwritten_paths: Vec<Vec<String>>,
+}
+
+#[derive(Serialize)]
+pub struct PriorityChange {
+    pub file: String,
+    pub path: Vec<String>,
+    pub before: Option<MergePriority>,
+    pub after: Option<MergePriority>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewFile {
@@ -283,6 +334,7 @@ pub struct Preview {
     pub id: String,
     pub label: String,
     pub files: Vec<PreviewFile>,
+    pub priority_changes: Vec<PriorityChange>,
     // 预览只传递计划中的警告和错误，不附加普通操作消息。
     pub notices: Vec<String>,
 }

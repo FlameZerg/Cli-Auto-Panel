@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Bootstrap, Change, CommitOutcome, Document, Kind, LayoutOutcome, MergePriority, Preparation } from "./types";
+import type { Bootstrap, Change, CommitOutcome, Document, Kind, LayoutOutcome, MergePreview, MergePriority, Preparation, PriorityOverride } from "./types";
 
 let pendingBootstrap: Promise<Bootstrap> | null = null;
 function bootstrap(): Promise<Bootstrap> {
@@ -25,8 +25,11 @@ export const api = {
   readConfig: (id: string) => invoke<Document>("read_config", { id }),
   // 草稿级预览显式传递优先级，和保存采用同一规则，只读运算、不落盘。
   previewMerge: (kind: Kind, content: string, template: string | null, mergePriority: MergePriority,
-    configId: string | null = null) =>
-    invoke<string>("preview_merge", { kind, content, template, configId, mergePriority }),
+    configId: string | null, templateId: string | null,
+    priorityOverrides: readonly PriorityOverride[], originalContent: string | null) =>
+    invoke<MergePreview>("preview_merge", {
+      kind, content, template, configId, templateId, mergePriority, priorityOverrides, originalContent,
+    }),
   prepare: (expectedRevision: number, change: Change, expectedLayoutRevision: number) =>
     invoke<Preparation>("prepare_change", { request: { expectedRevision, expectedLayoutRevision, change } }),
   // 布局直接保存到小份数据库状态，不生成配置备份或占用预览计划。

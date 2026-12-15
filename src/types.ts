@@ -1,6 +1,33 @@
 export type Kind = "codex" | "claude";
 export type MergePriority = "current" | "template";
 
+// 行号只用于本轮预览，持久化时按完整键段选择来源。
+export interface PriorityOverride {
+  readonly path: readonly string[];
+  readonly priority: MergePriority;
+}
+
+export interface FieldLocation {
+  path: readonly string[];
+  startLine: number;
+  endLine: number;
+  startColumn: number;
+  array: boolean;
+}
+
+export interface FieldLocations {
+  current: FieldLocation[];
+  template: FieldLocation[];
+  after: FieldLocation[];
+}
+
+export interface MergePreview {
+  after: string;
+  locations: FieldLocations | null;
+  overwrittenPaths: readonly (readonly string[])[];
+  priorityOverrides: readonly PriorityOverride[];
+}
+
 export interface Template {
   id: string;
   name: string;
@@ -19,6 +46,7 @@ export interface Binding {
   lastHash: string;
   // 当前优先保护本地修改与删除的路径，通用优先重新计算；旧状态中可省略。
   overrides?: string[][];
+  priorityOverrides?: readonly PriorityOverride[];
 }
 
 export interface ConfigEntry {
@@ -97,6 +125,9 @@ export interface Preview {
   id: string;
   label: string;
   files: { path: string; action: string; before: string; after: string }[];
+  priorityChanges: {
+    file: string; path: string[]; before: MergePriority | null; after: MergePriority | null;
+  }[];
   // 与后端计划共用警告和错误清单，不记录普通操作结果。
   notices: string[];
 }
@@ -110,10 +141,12 @@ export type Change =
   | {
       type: "saveConfig"; id: string; name: string; content: string;
       templateId: string | null; mergePriority: MergePriority; expectedHash: string;
+      priorityOverrides: readonly PriorityOverride[];
     }
   | {
       type: "createAlias"; kind: Kind; name: string; content: string;
       templateId: string | null; mergePriority: MergePriority;
+      priorityOverrides: readonly PriorityOverride[];
     }
   | { type: "removeAlias"; name: string }
   | { type: "deleteConfig"; id: string; expectedHash: string }
@@ -139,11 +172,22 @@ export interface TemplateDraft {
   content: string;
 }
 
-export interface ConfigDraft {
+interface PriorityDraft {
+  mergePriority: MergePriority;
+  priorityOverrides: readonly PriorityOverride[];
+}
+
+export interface BindingDraft extends PriorityDraft {
+  templateId: string | null;
+  // 同一编辑会话中切回原绑定可找回尚未提交的选择。
+  prioritiesByTemplate: ReadonlyMap<string, PriorityDraft>;
+}
+
+export interface ConfigDraft extends BindingDraft {
   name: string;
   content: string;
+  // 打开时的正文用于识别本次编辑，原文件有解析错误时没有可靠的比较基线。
+  originalContent: string | null;
   hash: string;
-  templateId: string | null;
-  mergePriority: MergePriority;
   notices: string[];
 }

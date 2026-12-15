@@ -32,11 +32,12 @@ async fn read_config(app: tauri::AppHandle, id: String) -> std::result::Result<D
 #[tauri::command]
 async fn preview_merge(
     app: tauri::AppHandle, kind: Kind, content: String, template: Option<String>, config_id: Option<String>,
-    merge_priority: MergePriority,
-) -> std::result::Result<String, String> {
+    template_id: Option<String>, merge_priority: MergePriority, priority_overrides: Option<Vec<PriorityOverride>>,
+    original_content: Option<String>,
+) -> std::result::Result<MergePreview, String> {
     // 优先级作为显式预览参数传递，切换草稿时无需先写入绑定状态。
     access(app, move |engine| engine.preview_merge(kind, &content, template.as_deref(), config_id.as_deref(),
-        merge_priority)).await
+        template_id.as_deref(), merge_priority, priority_overrides.as_deref(), original_content.as_deref())).await
 }
 
 #[tauri::command]

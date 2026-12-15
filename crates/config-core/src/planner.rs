@@ -7,6 +7,10 @@ use std::path::Path;
 
 const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
+// 通过真实 Windows 文件、PowerShell 解析和临时数据库核对绑定生命周期。
+#[cfg(all(test, windows))]
+mod priority_tests;
+
 pub fn validate(kind: Kind, content: &str) -> Result<()> {
     if content.len() > MAX_CONFIG_BYTES { return Err("单份配置不能超过 4 MiB。".into()); }
     match kind {
@@ -19,20 +23,32 @@ pub fn validate(kind: Kind, content: &str) -> Result<()> {
 // 解绑直接保留原文；预览与别名保存采用草稿优先级，通用更新采用每份绑定已保存的优先级。
 pub fn merge_config(
     kind: Kind, content: &str, binding: Option<&Binding>, selected_content: Option<&str>,
-    priority: MergePriority,
-) -> Result<(String, Vec<Vec<String>>)> {
-    let Some(selected) = selected_content else { return Ok((content.to_owned(), Vec::new())); };
+    priority: MergePriority, priority_overrides: &[PriorityOverride], preview: Option<&mut crate::preview_fields::PreviewFields<'_>>,
+) -> Result<(String, Vec<Vec<String>>, Vec<PriorityOverride>)> {
+    let Some(selected) = selected_content else { return Ok((content.to_owned(), Vec::new(), Vec::new())); };
     // 实际语法校验由下方合并器完成，避免每份绑定重复解析同一原文。
-    if content.len() > 4 * 1024 * 1024 { return Err("单份配置不能超过 4 MiB。".into()); }
+    if content.len() > MAX_CONFIG_BYTES || preview.as_ref().and_then(|p| p.original).is_some_and(|s| s.len() > MAX_CONFIG_BYTES) {
+        return Err("单份配置不能超过 4 MiB。".into());
+    }
     let previous = binding.map(|binding| binding.applied_content.as_str());
-    if previous.is_some_and(|old| old.len() > 4 * 1024 * 1024) || selected.len() > 4 * 1024 * 1024 {
+    if previous.is_some_and(|old| old.len() > MAX_CONFIG_BYTES) || selected.len() > MAX_CONFIG_BYTES {
         return Err("单份通用配置不能超过 4 MiB。".into());
     }
     let overrides = binding.map(|binding| binding.overrides.as_slice()).unwrap_or(&[]);
+    // 合并器返回本轮实际生效的规则，预览、直接保存和通用配置同步共用同一结果。
     match kind {
-        Kind::Claude => merge_json::sync(content, previous, selected, overrides, priority),
-        Kind::Codex => merge_toml::sync(content, previous, selected, overrides, priority),
+        Kind::Claude => merge_json::sync(content, previous, selected, overrides, priority, priority_overrides, preview),
+        Kind::Codex => merge_toml::sync(content, previous, selected, overrides, priority, priority_overrides, preview),
     }
+}
+
+// 旧请求只继承当前绑定的显式规则，原有三方合并仍需使用上次实际应用的基线。
+pub fn draft_rules<'a>(
+    binding: Option<&'a Binding>, template_id: Option<&str>, requested: Option<&'a [PriorityOverride]>,
+) -> &'a [PriorityOverride] {
+    requested.or_else(|| binding
+        .filter(|old| Some(old.template_id.as_str()) == template_id)
+        .map(|old| old.priority_overrides.as_slice())).unwrap_or_default()
 }
 
 fn config<'a>(inventory: &'a Inventory, id: &str) -> Result<&'a ConfigEntry> {
@@ -66,13 +82,13 @@ fn check_output(paths: &Paths, plan: &mut ApplyPlan, kind: Kind, content: &str) 
 
 fn replace_binding(
     plan: &mut ApplyPlan, config_id: &str, path: &Path, selected: Option<&Template>, hash: String,
-    overrides: Vec<Vec<String>>, merge_priority: MergePriority,
+    overrides: Vec<Vec<String>>, priority_overrides: Vec<PriorityOverride>, merge_priority: MergePriority,
 ) {
     if let Some(selected) = selected {
         let binding = Binding {
             config_id: config_id.into(), config_path: Some(path.to_string_lossy().into()), template_id: selected.id.clone(),
             applied_content: selected.content.clone(), applied_revision: selected.revision, last_hash: hash,
-            overrides, merge_priority,
+            overrides, priority_overrides, merge_priority,
         };
         if plan.after_state.bindings.iter().any(|b| b.config_id == config_id) {
             plan.after_state.bindings = plan.after_state.bindings.iter().map(|b| {
@@ -88,7 +104,8 @@ fn replace_binding(
 
 fn save_config(
     paths: &Paths, plan: &mut ApplyPlan, entry: &ConfigEntry,
-    content: &str, template_id: Option<&str>, merge_priority: MergePriority, expected_hash: &str,
+    content: &str, template_id: Option<&str>, merge_priority: MergePriority,
+    priority_overrides: Option<&[PriorityOverride]>, expected_hash: &str,
 ) -> Result<()> {
     if let Some(error) = &entry.error { return Err(error.clone()); }
     let path = discovery::managed_path(paths, Path::new(&entry.path), entry.kind)?;
@@ -99,15 +116,17 @@ fn save_config(
     }
     let old = plan.after_state.bindings.iter().find(|b| b.config_id == entry.id);
     let selected = template_id.map(|id| template(&plan.after_state, id, entry.kind).cloned()).transpose()?;
-    let (output, overrides) = merge_config(entry.kind, content, old,
-        selected.as_ref().map(|t| t.content.as_str()), merge_priority)?;
+    let rules = draft_rules(old, template_id, priority_overrides);
+    let (output, overrides, rules) = merge_config(entry.kind, content, old,
+        selected.as_ref().map(|t| t.content.as_str()), merge_priority, rules, None)
+        .map_err(|error| format!("{}：{error}", entry.path))?;
     let original = Text::decode(&raw, false)?;
     // 编辑器会规范化换行；未修改正文时复用完整字节，解绑只改变面板绑定状态。
     let unchanged = output.replace("\r\n", "\n") == original.value.replace("\r\n", "\n");
     if !unchanged || selected.is_some() { check_output(paths, plan, entry.kind, &output)?; }
     let bytes = if unchanged { raw } else { original.encode(&output) };
     change.after = Some(files::pack(&bytes));
-    replace_binding(plan, &entry.id, &path, selected.as_ref(), files::hash(&bytes), overrides, merge_priority);
+    replace_binding(plan, &entry.id, &path, selected.as_ref(), files::hash(&bytes), overrides, rules, merge_priority);
     plan.files.push(change);
     let filename = binding_recovery::filename(&path).unwrap_or_else(|| entry.path.clone());
     plan.label = format!("保存「{filename}」及模板绑定");
@@ -167,9 +186,10 @@ fn save_template(
         if entry.hash.as_deref() != Some(files::hash(&raw).as_str()) {
             return Err("准备同步时绑定文件再次发生外部改动，请刷新清单后重试。".into());
         }
-        let (original, (output, overrides)) = match Text::decode(&raw, false).and_then(|original| {
+        let (original, (output, overrides, priority_overrides)) = match Text::decode(&raw, false).and_then(|original| {
             if original.value.len() > MAX_CONFIG_BYTES { return Err("单份配置不能超过 4 MiB。".into()); }
-            let merged = merge_config(kind, &original.value, Some(&binding), Some(&content), binding.merge_priority)?;
+            let merged = merge_config(kind, &original.value, Some(&binding), Some(&content),
+                binding.merge_priority, &binding.priority_overrides, None)?;
             Ok((original, merged))
         }) {
             Ok(result) => result,
@@ -184,7 +204,7 @@ fn save_template(
         updates.insert(binding.config_id.clone(), Binding {
             config_path: Some(entry.path.clone()),
             applied_content: content.clone(), applied_revision: next.revision,
-            last_hash: files::hash(&bytes), overrides, ..binding
+            last_hash: files::hash(&bytes), overrides, priority_overrides, ..binding
         });
         plan.files.push(change);
     }
@@ -199,12 +219,12 @@ fn save_template(
 fn create_alias(
     paths: &Paths, ast: &AstResult, profile: &str, inventory: &Inventory, plan: &mut ApplyPlan,
     kind: Kind, name: &str, content: &str, template_id: Option<&str>,
-    merge_priority: MergePriority,
+    merge_priority: MergePriority, priority_overrides: &[PriorityOverride],
 ) -> Result<()> {
     validate(kind, content)?;
     let selected = template_id.map(|id| template(&plan.after_state, id, kind).cloned()).transpose()?;
-    let (output, overrides) = merge_config(kind, content, None,
-        selected.as_ref().map(|template| template.content.as_str()), merge_priority)?;
+    let (output, overrides, priority_overrides) = merge_config(kind, content, None,
+        selected.as_ref().map(|template| template.content.as_str()), merge_priority, priority_overrides, None)?;
     check_output(paths, plan, kind, &output)?;
     let path = alias_service::create(paths, plan, ast, profile, kind, name, &output)?;
     let id = discovery::key(&path);
@@ -212,7 +232,7 @@ fn create_alias(
         || plan.before_state.bindings.iter().any(|binding| binding.config_id == id) {
         return Err(format!("「{}」已在管理清单中或仍有关联绑定。", path.display()));
     }
-    replace_binding(plan, &id, &path, selected.as_ref(), files::hash(output.as_bytes()), overrides, merge_priority);
+    replace_binding(plan, &id, &path, selected.as_ref(), files::hash(output.as_bytes()), overrides, priority_overrides, merge_priority);
     plan.identity_changes.push(ConfigIdentityChange { before: None, after: Some(id) });
     plan.label = "新建配置文件并注册别名".into();
     Ok(())
@@ -304,14 +324,15 @@ pub fn prepare(
     match request.change {
         Change::SaveTemplate { id, name, kind, content } =>
             save_template(paths, inventory, orphaned, &mut plan, id, name, kind, content)?,
-        Change::SaveConfig { id, name, content, template_id, merge_priority, expected_hash } => {
+        Change::SaveConfig { id, name, content, template_id, merge_priority, priority_overrides, expected_hash } => {
             let entry = config(inventory, &id)?;
-            save_config(paths, &mut plan, entry, &content, template_id.as_deref(), merge_priority, &expected_hash)?;
+            save_config(paths, &mut plan, entry, &content, template_id.as_deref(), merge_priority,
+                priority_overrides.as_deref(), &expected_hash)?;
             rename_service::relocate(paths, &mut plan, ast, &profile, inventory, entry, name.as_deref())?;
         }
-        Change::CreateAlias { kind, name, content, template_id, merge_priority } =>
+        Change::CreateAlias { kind, name, content, template_id, merge_priority, priority_overrides } =>
             create_alias(paths, ast, &profile, inventory, &mut plan, kind, &name,
-                &content, template_id.as_deref(), merge_priority)?,
+                &content, template_id.as_deref(), merge_priority, priority_overrides.as_deref().unwrap_or_default())?,
         Change::DeleteTemplate { id } => {
             let target = plan.after_state.templates.iter().find(|t| t.id == id).ok_or("模板不存在。")?;
             plan.label = format!("删除通用配置「{}」", target.name);

@@ -1,4 +1,5 @@
-use crate::{merge_policy::{self, Overrides}, model::{MergePriority, Result}};
+use crate::{merge_policy::{self, FieldValue, Overrides}, model::{Kind, MergePriority, PriorityOverride, Result}};
+use crate::preview_fields::{overwritten_paths, PreviewFields};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
@@ -96,7 +97,7 @@ fn merge_object(
         let value = merge_value(current.get(&key), previous.get(&key), selected.get(&key), &path, overrides, priority);
         match value {
             Some(value) => { result.insert(key.clone(), value); }
-            None => { result.remove(&key); }
+            None => { result.shift_remove(&key); }
         }
     }
     result
@@ -138,19 +139,137 @@ fn merge_value(
     current.cloned()
 }
 
+// 仅对象展开为子字段；null、数组和数值沿用严格解析后的语义。
+impl FieldValue for Value {
+    fn fields(&self) -> Option<impl Iterator<Item = (&str, &Self)>> {
+        self.as_object().map(|object| object.iter().map(|(key, value)| (key.as_str(), value)))
+    }
+
+    fn child(&self, key: &str) -> Option<&Self> { self.get(key) }
+    fn same(&self, other: &Self) -> bool { self == other }
+}
+
 pub fn sync(
-    config: &str, previous: Option<&str>, snippet: &str, protected: &[Vec<String>], priority: MergePriority,
-) -> Result<(String, Overrides)> {
+    config: &str, previous: Option<&str>, snippet: &str, protected: &[Vec<String>],
+    priority: MergePriority, priority_overrides: &[PriorityOverride], preview: Option<&mut PreviewFields<'_>>,
+) -> Result<(String, Overrides, Vec<PriorityOverride>)> {
     let current = parse(config)?;
     let previous = previous.filter(|text| !text.trim().is_empty()).map(parse).transpose()?
         .unwrap_or_else(|| Value::Object(Map::new()));
     let selected = if snippet.trim().is_empty() { Value::Object(Map::new()) } else { parse(snippet)? };
+    let rules = merge_policy::active_rules(Kind::Claude, priority_overrides, &current, &selected)?;
     // 通用优先重新计算保护路径，不保留已被通用值覆盖的旧手动记录。
     let mut overrides = if priority == MergePriority::Current { protected.to_vec() } else { Vec::new() };
-    let (Value::Object(current_object), Value::Object(previous), Value::Object(selected)) =
-        (&current, previous, selected) else { return Err("配置必须是 JSON 对象。".into()); };
-    let result = Value::Object(merge_object(current_object, &previous, &selected, &[], &mut overrides, priority));
+    let (Value::Object(current_object), Value::Object(previous_object), Value::Object(selected_object)) =
+        (&current, &previous, &selected) else { return Err("配置必须是 JSON 对象。".into()); };
+    let mut result = Value::Object(merge_object(
+        current_object, previous_object, selected_object, &[], &mut overrides, priority,
+    ));
+    // 基础合并可能整块替换或跳过对象，显式规则必须在此之后逐路径应用。
+    for rule in &rules {
+        apply_rule(&mut result, Some(&current), Some(&selected), &rule.path, rule)?;
+    }
+    if let Some(fields) = preview {
+        if let Some(original) = fields.original {
+            fields.overwritten_paths = overwritten_paths(&parse(original)?, &current, &result);
+        }
+    }
     // 无语义变化时保留缩进、换行及末尾空白，避免仅切换绑定就重写文件。
     let output = if result == current { config.to_owned() } else { render(&result)? };
-    Ok((output, overrides))
+    Ok((output, overrides, rules))
+}
+
+fn apply_rule(
+    result: &mut Value, current: Option<&Value>, template: Option<&Value>,
+    path: &[String], rule: &PriorityOverride,
+) -> Result<()> {
+    let (key, rest) = path.split_first().ok_or_else(|| rule.conflict())?;
+    // 数组只能整项取值，两侧任一父级改变类型都不能推断为字段删除。
+    if current.is_some_and(|v| !v.is_object()) || template.is_some_and(|v| !v.is_object()) {
+        return Err(rule.conflict());
+    }
+    let local = current.and_then(|v| v.get(key.as_str()));
+    let shared = template.and_then(|v| v.get(key.as_str()));
+    let object = result.as_object_mut().ok_or_else(|| rule.conflict())?;
+    if rest.is_empty() {
+        if local.is_some_and(Value::is_object) || shared.is_some_and(Value::is_object) {
+            return Err(rule.conflict());
+        }
+        match rule.source(local, shared) {
+            Some(value) => { object.insert(key.clone(), value.clone()); }
+            None => { object.shift_remove(key); }
+        }
+        return Ok(());
+    }
+    // 基础合并已删掉的父对象，不能因选择一个缺失的子项而重新出现。
+    let keep_empty = local.is_some() && object.contains_key(key);
+    let target = object.entry(key.clone()).or_insert_with(|| Value::Object(Map::new()));
+    apply_rule(target, local, shared, rest, rule)?;
+    // 仅清理合并引入的空壳，保留用户原有的空对象。
+    if !keep_empty && target.as_object().is_some_and(Map::is_empty) {
+        object.shift_remove(key);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merge_policy::rule;
+    use MergePriority::{Current, Template};
+    use serde_json::json;
+
+    #[test]
+    fn explicit_sources_survive_default_changes_and_reset() {
+        let local = r#"{"model":"local","model_reasoning_effort":"medium","model_verbosity":"low"}"#;
+        let shared = r#"{"model":"shared","model_reasoning_effort":"high","model_verbosity":"medium"}"#;
+        let rules = [rule(&["model"], Current), rule(&["model_reasoning_effort"], Template)];
+        for priority in [Template, Current, Template] {
+            let output = sync(local, None, shared, &[], priority, &rules, None).unwrap().0;
+            let value = parse(&output).unwrap();
+            assert_eq!(value["model"], "local");
+            assert_eq!(value["model_reasoning_effort"], "high");
+            assert_eq!(value["model_verbosity"], if priority == Current { "low" } else { "medium" });
+            let reset = sync(local, None, shared, &[], priority, &[], None).unwrap().0;
+            assert_eq!(parse(&reset).unwrap(), parse(if priority == Current { local } else { shared }).unwrap());
+        }
+        let original = "{\r\n  \"model\": \"local\"\r\n}\r\n";
+        assert_eq!(sync(original, None, original, &[], Template, &rules, None).unwrap().0, original);
+    }
+
+    #[test]
+    fn nested_rules_override_only_the_selected_leaf() {
+        let local = r#"{"a":{"b":1,"c":0},"a.b":3,"b":4,"arr":[1],"nil":true}"#;
+        let shared = r#"{"a":{"b":2,"c":2},"a.b":0,"b":5,"arr":[],"nil":null,"empty":""}"#;
+        let rules = [rule(&["a","b"], Template), rule(&["a.b"], Current), rule(&["arr"], Template),
+            rule(&["nil"], Template), rule(&["empty"], Template)];
+        let protected = vec![vec!["a".into()]];
+        let output = sync(local, None, shared, &protected, Current, &rules, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap(), json!({"a":{"b":2,"c":0},"a.b":3,"b":4,"arr":[],"nil":null,"empty":""}));
+        let output = sync("{}", None, shared, &protected, Current, &rules, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap()["a"], json!({"b":2}));
+        for path in [&["a"][..], &["arr","0"], &["nil","x"]] {
+            assert!(sync(local, None, shared, &[], Current, &[rule(path, Template)], None).is_err());
+        }
+        assert!(sync(r#"{"x":1,"x":2}"#, None, "{}", &[], Current, &rules, None).is_err());
+    }
+
+    #[test]
+    fn missing_sources_remove_only_the_target_and_resume_when_restored() {
+        let shared = r#"{"parent":{"x":true,"y":2}}"#;
+        let path = ["parent", "x"];
+        let local = [rule(&path, Current)];
+        let remote = [rule(&path, Template)];
+        let output = sync("{}", None, shared, &[], Template, &local, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap(), json!({"parent":{"y":2}}));
+        let output = sync(shared, Some(shared), "{}", &[], Template, &local, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap(), json!({"parent":{"x":true}}));
+        assert_eq!(sync(shared, Some(shared), "{}", &[], Template, &remote, None).unwrap().0, "{}\n");
+        let output = sync(shared, Some(shared), "{}", &[], Current, &remote, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap(), json!({"parent":{"y":2}}));
+        let output = sync(&output, Some(shared), shared, &[], Current, &remote, None).unwrap().0;
+        assert_eq!(parse(&output).unwrap(), parse(shared).unwrap());
+        let only = r#"{"parent":{"x":1}}"#;
+        assert_eq!(sync("{}", None, only, &[], Template, &local, None).unwrap().0, "{}");
+    }
 }
