@@ -1,7 +1,8 @@
 import { StateEffect, StateField, type EditorState, type Range } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
 import type { DiffLine } from "./lineDiff";
-import { priorityHints, type LineActions, type PriorityHint } from "./priorityHint";
+import { priorityHints, type LineActions } from "./priorityHint";
+import type { CompactAddedBlock } from "./compactTomlDiff";
 import type { Translator } from "../../locales";
 
 export const setInlineDiff = StateEffect.define<DecorationSet>();
@@ -19,23 +20,20 @@ export const inlineDiffField = StateField.define<DecorationSet>({
 });
 
 class AddedLinesWidget extends WidgetType {
-  constructor(readonly lines: readonly DiffLine[], readonly t: Translator,
-    readonly hints?: ReadonlyMap<DiffLine, PriorityHint>) { super(); }
+  constructor(readonly lines: readonly DiffLine[], readonly t: Translator) { super(); }
 
   eq(other: AddedLinesWidget) {
-    return this.hints === other.hints && this.t === other.t && this.lines.length === other.lines.length && this.lines.every((line, index) => {
+    return this.t === other.t && this.lines.length === other.lines.length && this.lines.every((line, index) => {
       const next = other.lines[index];
       return line.text === next.text && line.afterLine === next.afterLine && line.noNewline === next.noNewline;
     });
   }
 
-  toDOM(view: EditorView) {
+  toDOM() {
     const block = document.createElement("div");
     block.className = "cm-diff-added-block";
     block.contentEditable = "false";
     for (const line of this.lines) {
-      const hint = this.hints?.get(line);
-      if (hint) block.append(hint.toDOM(view));
       const row = document.createElement("div");
       row.className = "cm-diff-added-line";
       // 无障碍说明放在行上，不再为加号创建占据正文宽度的独立列。
@@ -57,7 +55,8 @@ class AddedLinesWidget extends WidgetType {
   }
 }
 
-export function createInlineDiffDecorations(state: EditorState, lines: readonly DiffLine[], t: Translator, actions?: LineActions): DecorationSet {
+export function createInlineDiffDecorations(state: EditorState, lines: readonly DiffLine[], t: Translator,
+  actions?: LineActions, compact?: ReadonlyMap<DiffLine, CompactAddedBlock>): DecorationSet {
   const ranges: Range<Decoration>[] = [];
   const hints = actions ? priorityHints(lines, actions, t) : undefined;
   let nextBeforeLine = 1;
@@ -67,17 +66,23 @@ export function createInlineDiffDecorations(state: EditorState, lines: readonly 
       const start = index;
       while (index < lines.length && lines[index].kind === "add") index += 1;
       // 新增内容锚定到下一条原文之前；无末尾换行时则放在文档末尾之后。
-      const beforeLine = nextBeforeLine <= state.doc.lines;
-      const position = beforeLine ? state.doc.line(nextBeforeLine).from : state.doc.length;
+      const restored = compact?.get(line);
+      const anchor = restored?.beforeLine ?? nextBeforeLine;
+      const beforeLine = anchor <= state.doc.lines;
+      const position = beforeLine ? state.doc.line(anchor).from : state.doc.length;
+      // 操作独立放在整个区段之前，不再插入节标题与内容之间。
+      const hint = hints?.get(line);
+      if (hint) ranges.push(Decoration.widget({ widget: hint, block: true, side: beforeLine ? -3 : 1 }).range(position));
       ranges.push(Decoration.widget({
-        widget: new AddedLinesWidget(lines.slice(start, index), t, hints), block: true, side: beforeLine ? -2 : 1,
+        widget: new AddedLinesWidget(restored ? [restored.heading] : lines.slice(start, index), t),
+        block: true, side: beforeLine ? -2 : 2,
       }).range(position));
       continue;
     }
     if (line.kind === "remove") {
       const position = state.doc.line(nextBeforeLine).from;
       const hint = hints?.get(line);
-      if (hint) ranges.push(Decoration.widget({ widget: hint, block: true, side: -1 }).range(position));
+      if (hint) ranges.push(Decoration.widget({ widget: hint, block: true, side: -3 }).range(position));
       ranges.push(Decoration.line({ attributes: {
         class: "cm-diff-removed-line",
         "data-no-newline": String(line.noNewline),

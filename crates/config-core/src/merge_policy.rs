@@ -54,13 +54,13 @@ fn normalize_rules(kind: Kind, rules: &[PriorityOverride]) -> Result<Vec<Priorit
     // 根表深度为零，最末一级表内仍允许包含一个叶子键。
     let limit = match kind { Kind::Codex => 65, Kind::Claude => 127 };
     if rules.iter().any(|rule| rule.path.is_empty() || rule.path.len() > limit) {
-        return Err(format!("行优先级路径必须包含 1 至 {limit} 个键段。"));
+        return Err(format!("字段优先级路径必须包含 1 至 {limit} 个键段。"));
     }
     let mut normalized = rules.to_vec();
     normalized.sort_by(|left, right| left.path.cmp(&right.path));
     for pair in normalized.windows(2) {
         if pair[1].path.starts_with(&pair[0].path) {
-            return Err(format!("行优先级路径重复或存在父子冲突：{:?}", pair[1].path));
+            return Err(format!("字段优先级路径重复或存在父子冲突：{:?}", pair[1].path));
         }
     }
     Ok(normalized)
@@ -76,7 +76,7 @@ impl PriorityOverride {
     }
 
     pub fn conflict(&self) -> String {
-        format!("字段 {:?} 的结构已变化，无法应用行优先级。请检查父级、数组或恢复跟随。", self.path)
+        format!("字段 {:?} 的结构已变化，无法应用字段优先级。请检查父级或数组。", self.path)
     }
 }
 

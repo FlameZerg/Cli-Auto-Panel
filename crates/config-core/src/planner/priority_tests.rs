@@ -32,7 +32,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).expect("清理独立的行优先级测试目录");
+        fs::remove_dir_all(&self.0).expect("清理独立的字段优先级测试目录");
     }
 }
 

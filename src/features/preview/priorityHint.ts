@@ -8,15 +8,21 @@ import type { DiffLine } from "./lineDiff";
 export interface LineActions {
   locations: FieldLocations;
   overwrittenPaths: readonly FieldPath[];
-  useCurrent: (path: FieldPath) => void;
+  useCurrent: (paths: readonly FieldPath[]) => void;
 }
 
-// 一条规则对应一个语义值。多行值只标第一次差异，同一行的多个冲突共享一行操作区。
+interface PriorityTarget {
+  path: FieldPath;
+  deleted: boolean;
+  showPath: boolean;
+}
+
+// 一条规则对应一个语义值；整个连续差异区段共享最上方的操作，包括节标题和空行。
 export function priorityHints(lines: readonly DiffLine[], actions: LineActions, t: Translator) {
   const { current, after } = actions.locations;
   const pending = new Set(actions.overwrittenPaths.map(fieldKey));
   const present = new Set(current.map((field) => fieldKey(field.path)));
-  const hints = new Map<DiffLine, PriorityHint>();
+  const targetsAt = new Map<DiffLine, PriorityTarget[]>();
   // 优先标记原文。删除后被补回或数组仅增加元素时，定位到对应的绿色差异上方。
   for (const side of ["remove", "add"] as const) {
     if (!pending.size) break;
@@ -28,19 +34,37 @@ export function priorityHints(lines: readonly DiffLine[], actions: LineActions, 
       const fields = fieldsAt(number);
       const paths = fields.filter((path) => pending.delete(fieldKey(path)));
       if (paths.length) {
-        const targets = paths.map((path) => ({ path, deleted: !present.has(fieldKey(path)) }));
-        hints.set(line, new PriorityHint(targets, fields.length > 1, actions.useCurrent, t));
+        targetsAt.set(line, paths.map((path) => ({
+          path, deleted: !present.has(fieldKey(path)), showPath: fields.length > 1,
+        })));
       }
       if (!pending.size) break;
     }
   }
+
+  const hints = new Map<DiffLine, PriorityHint>();
+  let startLine: DiffLine | undefined;
+  let group: PriorityTarget[] = [];
+  const saveGroup = () => {
+    if (startLine && group.length) hints.set(startLine, new PriorityHint(group, actions.useCurrent, t));
+    startLine = undefined;
+    group = [];
+  };
+  for (const line of lines) {
+    if (line.kind === "equal") {
+      saveGroup();
+      continue;
+    }
+    startLine ??= line;
+    group.push(...(targetsAt.get(line) ?? []));
+  }
+  saveGroup();
   return hints;
 }
 
 export class PriorityHint extends WidgetType {
   constructor(
-    readonly targets: readonly { path: FieldPath; deleted: boolean }[],
-    readonly showPath: boolean,
+    readonly targets: readonly PriorityTarget[],
     readonly useCurrent: LineActions["useCurrent"],
     readonly t: Translator,
   ) { super(); }
@@ -49,24 +73,30 @@ export class PriorityHint extends WidgetType {
     const row = document.createElement("div");
     row.className = "cm-priority-hint";
     row.contentEditable = "false";
-    for (const { path, deleted } of this.targets) {
-      const label = fieldLabel(path);
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "cm-priority-use";
-      button.textContent = this.t("使用");
-      button.title = this.t(deleted ? "使用当前配置，保留删除：{path}" : "使用当前配置：{path}", { path: label });
-      button.setAttribute("aria-label", button.title);
-      // 鼠标操作保留选区，键盘操作后将焦点还给编辑器，避免提示消失时丢失焦点。
-      button.addEventListener("mousedown", (event) => event.preventDefault());
-      button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        if (!view.dom.contains(button) || view.state.readOnly) return;
-        view.focus();
-        this.useCurrent(path);
-      });
-      row.append(button);
-      if (this.showPath) {
+    const paths = this.targets.map(({ path }) => path);
+    const labels = paths.map(fieldLabel);
+    const deletedCount = this.targets.filter(({ deleted }) => deleted).length;
+    const titleKey = deletedCount === this.targets.length
+      ? "使用当前配置，保留删除：{path}"
+      : deletedCount > 0 ? "使用当前配置并保留各字段现状：{path}" : "使用当前配置：{path}";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "cm-priority-use";
+    button.textContent = this.t("使用");
+    button.title = this.t(titleKey, { path: labels.join(", ") });
+    button.setAttribute("aria-label", button.title);
+    // 鼠标操作保留选区，键盘操作后将焦点还给编辑器，避免提示消失时丢失焦点。
+    button.addEventListener("mousedown", (event) => event.preventDefault());
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (!view.dom.contains(button) || view.state.readOnly) return;
+      view.focus();
+      this.useCurrent(paths);
+    });
+    row.append(button);
+    for (const { path, showPath } of this.targets) {
+      if (showPath) {
+        const label = fieldLabel(path);
         const name = document.createElement("code");
         name.textContent = label;
         name.title = label;

@@ -2,7 +2,7 @@ import { CodeEditor } from "../../components/CodeEditor";
 import { EditorActions } from "../../components/EditorActions";
 import { InlineNotice } from "../../components/InlineNotice";
 import { MergePrioritySelect } from "./MergePrioritySelect";
-import { useFieldPriority } from "./FieldPriorityControl";
+import { useFieldPriorityActions } from "./useFieldPriorityActions";
 import { noRules, switchTemplate } from "./fieldPriority";
 import { configName, configPath, fileName } from "./configNames";
 import { useMergePreview } from "../preview/useMergePreview";
@@ -30,7 +30,7 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
     templateId: selected?.id ?? null, configId: entry.id, mergePriority, priorityOverrides,
     revision: data.state.revision,
   });
-  const priority = useFieldPriority({
+  const priority = useFieldPriorityActions({
     locations: merged.locations, overwrittenPaths: merged.overwrittenPaths, activeRules: merged.activeRules,
     rules: priorityOverrides, fallback: mergePriority, disabled: disabled || !selected,
     onChange: (rules) => { if (draft) onChange({ ...draft, priorityOverrides: rules }); },
@@ -61,10 +61,8 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
           <option value="">{t("不应用通用配置")}</option>{templates.map((template) => <option value={template.id} key={template.id}>{template.name}</option>)}
         </select>
         {/* 新选择绑定默认应用通用值，持续同步由绑定开关控制。 */}
-        <MergePrioritySelect value={draft.mergePriority} disabled={disabled || !draft.templateId} onManage={priority.open}
-          ruleCount={priorityOverrides.length}
+        <MergePrioritySelect value={draft.mergePriority} disabled={disabled || !draft.templateId}
           onChange={(mergePriority) => onChange({ ...draft, mergePriority })} />
-        {priority.control}
       </div>
       {/* 差异直接装饰唯一的原文编辑器，不再在其下方重复渲染完整代码。 */}
       <CodeEditor key={entry.id} kind={entry.kind} value={draft.content}

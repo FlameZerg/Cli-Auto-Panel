@@ -6,8 +6,10 @@ import { InlineNotice } from "./InlineNotice";
 import { editorSetup, type EditorLanguage } from "./editorSetup";
 import { editorTheme } from "./editorTheme";
 import { buildLineDiff } from "../features/preview/lineDiff";
+import { compactTomlDiff } from "../features/preview/compactTomlDiff";
 import { createInlineDiffDecorations, inlineDiffField, setInlineDiff } from "../features/preview/inlineDiff";
 import type { LineActions } from "../features/preview/priorityHint";
+import type { FieldLocations } from "../types";
 import { refreshSearchLanguage, searchPhrases } from "./editorSearch";
 
 const noExtensions: Extension = [];
@@ -23,6 +25,8 @@ interface Props {
   onUpdate?: (update: ViewUpdate) => void;
   diff?: {
     after: string | null;
+    originalContent?: string | null;
+    locations?: FieldLocations | null;
     lineActions?: LineActions;
     loading: boolean;
     error: string;
@@ -62,10 +66,16 @@ export function CodeEditor({ value, kind, onChange, readOnly = false, label,
   initialDark.current = dark;
   // 只计算当前输入对应的差异；加载或失败时保持原文可编辑，不沿用旧结果。
   const result = useMemo(() => {
-    if (!diff || diff.loading || diff.error || diff.after === null) return { lines: null, error: "" };
-    try { return { lines: buildLineDiff(value, diff.after), error: "" }; }
-    catch (failure) { return { lines: null, error: String(failure) }; }
-  }, [value, diff?.after, diff?.loading, diff?.error]);
+    if (!diff || diff.loading || diff.error || diff.after === null) return { lines: null, compact: undefined, error: "" };
+    try {
+      const lines = buildLineDiff(value, diff.after);
+      // 只投影已删除标题且正文完整重复的 TOML 节，不改动草稿与真实合并结果。
+      const compact = kind === "codex" && diff.originalContent != null && diff.locations
+        ? compactTomlDiff(diff.originalContent, value, lines, diff.locations) : undefined;
+      return { lines, compact, error: "" };
+    }
+    catch (failure) { return { lines: null, compact: undefined, error: String(failure) }; }
+  }, [value, kind, diff?.after, diff?.originalContent, diff?.locations, diff?.loading, diff?.error]);
   const diffError = diff?.error || result.error;
   callback.current = onChange;
   initialValue.current = value;
@@ -147,8 +157,8 @@ export function CodeEditor({ value, kind, onChange, readOnly = false, label,
     if (!editor) return;
     // 按编辑器规范化后的文本核对基线，兼容 Windows CRLF，且不把预览行写入文档。
     const lines = editor.state.doc.eq(editor.state.toText(value)) ? result.lines : null;
-    editor.dispatch({ effects: setInlineDiff.of(createInlineDiffDecorations(editor.state, lines ?? [], t, diff?.lineActions)) });
-  }, [value, result.lines, diff?.lineActions, kind, t, dark]);
+    editor.dispatch({ effects: setInlineDiff.of(createInlineDiffDecorations(editor.state, lines ?? [], t, diff?.lineActions, result.compact)) });
+  }, [value, result.lines, result.compact, diff?.lineActions, kind, t, dark]);
 
   return <div className="code-editor-shell" aria-busy={diff?.loading}>
     {/* 移除共享配置说明栏，仅在差异运算真实失败时保留错误。 */}

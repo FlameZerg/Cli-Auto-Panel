@@ -37,7 +37,7 @@ export function PreviewDialog({ preview, busy, error, editor, deleting, onEdit, 
       <InlineNotice messages={[error]} tone="error" />
       {/* 规则属于绑定元数据，单独列出文件、完整字段及来源变化。 */}
       {preview.priorityChanges.length > 0 && <section className="priority-changes">
-        <h3>{t("行优先级变更")}</h3>
+        <h3>{t("字段优先级变更")}</h3>
         <ul>{preview.priorityChanges.map(({ file, path, before, after }) =>
           <li key={JSON.stringify([file, path])}>
             <span>{file}</span><code>{fieldLabel(path)}</code>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CodeEditor } from "../../components/CodeEditor";
 import { MergePrioritySelect } from "./MergePrioritySelect";
-import { useFieldPriority } from "./FieldPriorityControl";
+import { useFieldPriorityActions } from "./useFieldPriorityActions";
 import { noRules, switchTemplate } from "./fieldPriority";
 import { configFilename } from "./configNames";
 import { useMergePreview } from "../preview/useMergePreview";
@@ -39,7 +39,7 @@ export function CreateAliasForm({ kind, data, disabled, onSubmit, onDirty, onErr
     kind, content, originalContent, template: selected?.content ?? null, mergePriority,
     templateId, priorityOverrides, revision: data.state.revision,
   });
-  const priority = useFieldPriority({
+  const priority = useFieldPriorityActions({
     locations: merged.locations, overwrittenPaths: merged.overwrittenPaths, activeRules: merged.activeRules,
     rules: priorityOverrides, fallback: mergePriority, disabled: disabled || copying || !selected,
     onChange: (rules) => change(() => setBinding({ ...binding, priorityOverrides: rules })),
@@ -78,9 +78,7 @@ export function CreateAliasForm({ kind, data, disabled, onSubmit, onDirty, onErr
         </select></label>
         {/* 新建与编辑共用合并选择，不改变持续同步的绑定关系。 */}
         <label>{t("合并优先级")}<MergePrioritySelect value={mergePriority} disabled={disabled || copying || !templateId}
-          onManage={priority.open} ruleCount={priorityOverrides.length}
           onChange={(value) => change(() => setBinding({ ...binding, mergePriority: value }))} /></label>
-        {priority.control}
       </div>
       {/* 目标路径属于表单辅助信息，不进入警告和错误消息组件。 */}
       <p className="file-path">{t("将创建 {path}", { path: `${root}\\${filename}` })}</p>
