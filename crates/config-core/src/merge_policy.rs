@@ -3,6 +3,33 @@ use crate::model::{ApplyPlan, Kind, MergePriority, PriorityChange, PriorityOverr
 // 使用键路径而非点分字符串，避免含点的 JSON/TOML 键被误判为嵌套字段。
 pub type Overrides = Vec<Vec<String>>;
 
+// 保持当前配置中已有键的相对顺序，仅将重新引入的键插到源配置的邻近位置。
+pub(crate) fn stable_key_order(current: &[String], source: &[String], merged: &[String]) -> Vec<String> {
+    let merged_keys: std::collections::HashSet<_> = merged.iter().map(String::as_str).collect();
+    let current_keys: std::collections::HashSet<_> = current.iter().map(String::as_str).collect();
+    let source_positions: std::collections::HashMap<_, _> = source.iter().enumerate()
+        .map(|(index, key)| (key.as_str(), index)).collect();
+    let mut order: Vec<_> = current.iter().filter(|key| merged_keys.contains(key.as_str())).cloned().collect();
+    let new_keys: Vec<_> = source.iter().filter(|key| merged_keys.contains(key.as_str())
+        && !current_keys.contains(key.as_str())).cloned()
+        .chain(merged.iter().filter(|key| !source_positions.contains_key(key.as_str())
+            && !current_keys.contains(key.as_str())).cloned()).collect();
+
+    for key in new_keys {
+        let Some(position) = source_positions.get(key.as_str()).copied() else {
+            order.push(key);
+            continue;
+        };
+        let next = order.iter().position(|existing| source_positions.get(existing.as_str())
+            .is_some_and(|existing_position| *existing_position > position));
+        let previous = order.iter().rposition(|existing| source_positions.get(existing.as_str())
+            .is_some_and(|existing_position| *existing_position < position));
+        let insert_at = next.or_else(|| previous.map(|index| index + 1)).unwrap_or(order.len());
+        order.insert(insert_at, key);
+    }
+    order
+}
+
 #[cfg(test)]
 pub(crate) fn rule(path: &[&str], priority: MergePriority) -> PriorityOverride {
     PriorityOverride { path: path.iter().map(|key| key.to_string()).collect(), priority }
@@ -135,5 +162,23 @@ mod tests {
         let binding: crate::model::Binding = serde_json::from_value(old.clone()).unwrap();
         assert!(binding.priority_overrides.is_empty());
         assert_eq!(serde_json::to_value(binding).unwrap(), old);
+    }
+
+    #[test]
+    fn stable_key_order_preserves_current_order_and_restores_missing_neighbors() {
+        let current = strings(&["first", "last"]);
+        let source = strings(&["last", "removed", "first"]);
+        let merged = strings(&["first", "last", "removed"]);
+        assert_eq!(stable_key_order(&current, &source, &merged), strings(&["removed", "first", "last"]));
+
+        let current = strings(&["type", "startup", "required"]);
+        let source = strings(&["type", "startup", "tool", "approval", "required"]);
+        let merged = strings(&["type", "startup", "required", "tool", "approval"]);
+        assert_eq!(stable_key_order(&current, &source, &merged),
+            strings(&["type", "startup", "tool", "approval", "required"]));
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
     }
 }

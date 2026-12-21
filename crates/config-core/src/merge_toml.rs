@@ -97,10 +97,33 @@ fn put_item(table: &mut dyn TableLike, key: &str, mut item: Item) {
     table.insert(key, item);
 }
 
+fn reorder_table(target: &mut dyn TableLike, previous: &dyn TableLike, selected: &dyn TableLike,
+    current: &[String]) {
+    let source: Vec<_> = previous.iter().chain(selected.iter()).map(|(key, _)| key.to_owned())
+        .fold((HashSet::new(), Vec::new()), |(mut seen, mut keys), key| {
+            if seen.insert(key.clone()) { keys.push(key); }
+            (seen, keys)
+        }).1;
+    let merged: Vec<_> = target.iter().map(|(key, _)| key.to_owned()).collect();
+    let keys = merge_policy::stable_key_order(current, &source, &merged);
+    if keys == current { return; }
+
+    // 通过 entry_format 保留解析得到的键装饰和注释，再按新顺序重建表项。
+    let entries: Vec<_> = keys.into_iter().map(|key| {
+        let (formatted, item) = target.get_key_value(&key).expect("表项顺序来自同一张表");
+        (formatted.clone(), item.clone())
+    }).collect();
+    target.clear();
+    for (key, item) in entries {
+        target.entry_format(&key).or_insert(item);
+    }
+}
+
 fn merge_table(
     target: &mut dyn TableLike, previous: &dyn TableLike, selected: &dyn TableLike,
     parent: &[String], overrides: &mut Overrides, priority: MergePriority,
 ) {
+    let current_order: Vec<_> = target.iter().map(|(key, _)| key.to_owned()).collect();
     // 保留输入配置的表项顺序；仅对重复键去重，避免新建草稿被字典序重排。
     let mut seen = HashSet::new();
     let keys: Vec<String> = previous.iter().chain(selected.iter())
@@ -117,6 +140,8 @@ fn merge_table(
             None => { target.remove(&key); }
         }
     }
+    // 缺失字段由 table.insert 追加到末尾；将其插回旧基线和共享配置中的邻近位置。
+    reorder_table(target, previous, selected, &current_order);
 }
 
 fn merge_item(
@@ -380,6 +405,25 @@ mod tests {
         assert!(parse(&output).unwrap()["parent"].get("x").is_none());
         let output = sync(&output, Some(shared), shared, &[], Current, &remote, None).unwrap().0;
         assert_eq!(parse(&output).unwrap()["parent"]["x"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn restored_fields_keep_their_previous_table_position() {
+        let original = "[mcp_servers.cunzhi]\ntype = 'stdio'\nstartup_timeout_sec = 43200\ntool_timeout_sec = 43200\ndefault_tools_approval_mode = 'approve'\nrequired = true\n";
+        let current = "[mcp_servers.cunzhi]\ntype = 'stdio'\nstartup_timeout_sec = 43200\nrequired = true\n";
+        let output = sync(current, Some(original), original, &[], MergePriority::Template, &[], None).unwrap().0;
+        let positions = ["startup_timeout_sec", "tool_timeout_sec", "default_tools_approval_mode", "required"]
+            .map(|key| output.find(key).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{output}");
+    }
+
+    #[test]
+    fn restored_fields_do_not_reorder_existing_custom_fields() {
+        let original = "[server]\nlast = 1\nremoved = 2\nfirst = 3\n";
+        let current = "[server]\nfirst = 3\nlast = 1\n";
+        let output = sync(current, Some(original), original, &[], MergePriority::Template, &[], None).unwrap().0;
+        assert!(output.find("first").unwrap() < output.find("last").unwrap(), "{output}");
+        assert!(output.find("removed").unwrap() < output.find("first").unwrap(), "{output}");
     }
 
     #[test]

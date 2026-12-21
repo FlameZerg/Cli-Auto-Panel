@@ -84,6 +84,7 @@ fn merge_object(
     parent: &[String], overrides: &mut Overrides, priority: MergePriority,
 ) -> Map<String, Value> {
     let mut result = current.clone();
+    let current_keys: Vec<_> = current.keys().cloned().collect();
     // 保留输入配置的键顺序；仅对重复键去重，避免新建草稿被字典序重排。
     let mut seen = HashSet::new();
     let keys: Vec<String> = previous.keys().chain(selected.keys())
@@ -91,7 +92,8 @@ fn merge_object(
             let key = key.to_owned();
             seen.insert(key.clone()).then_some(key)
         }).collect();
-    for key in keys {
+    for key in &keys {
+        let key = key.to_owned();
         let path: Vec<_> = parent.iter().cloned().chain(std::iter::once(key.clone())).collect();
         if priority == MergePriority::Current && merge_policy::protected(overrides, &path) { continue; }
         let value = merge_value(current.get(&key), previous.get(&key), selected.get(&key), &path, overrides, priority);
@@ -100,7 +102,14 @@ fn merge_object(
             None => { result.shift_remove(&key); }
         }
     }
-    result
+    // 与 TOML 保持一致，保留已有键顺序，只调整重新引入字段的插入位置。
+    let merged_keys: Vec<_> = result.keys().cloned().collect();
+    let ordered_keys = merge_policy::stable_key_order(&current_keys, &keys, &merged_keys);
+    let mut ordered = Map::new();
+    for key in ordered_keys {
+        if let Some(value) = result.remove(&key) { ordered.insert(key, value); }
+    }
+    ordered
 }
 
 fn merge_value(

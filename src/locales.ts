@@ -192,6 +192,7 @@ export const english = {
   "操作后": "After",
   "配置编辑器": "Configuration editor",
   "新增，第 {line} 行": "Added, line {line}",
+  "点击使用后，此处内容将被替换或移除。": "This content will be replaced or removed after choosing the current configuration.",
   "合并后删除的原文": "Original text removed by merge",
 } as const;
 

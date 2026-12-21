@@ -189,11 +189,11 @@ main > .welcome { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-
 }
 .cm-priority-hint::-webkit-scrollbar { display: none; }
 .cm-priority-hint .cm-priority-use {
-  flex: none; height: 100%; padding: 0 9px; border: 0; border-radius: 4px;
-  background: var(--card-selected-bg); color: var(--accent);
+  flex: none; height: 100%; padding: 0 9px; border: 1px solid var(--danger-outline-border); border-radius: 4px;
+  background: var(--danger-outline-bg); color: var(--danger-text);
   font: 600 12px/1 "Segoe UI", "Microsoft YaHei UI", sans-serif;
 }
-.cm-priority-hint .cm-priority-use:hover:not(:disabled) { background: var(--primary); color: var(--primary-text); }
+.cm-priority-hint .cm-priority-use:hover:not(:disabled) { background: var(--danger); color: #fff; border-color: var(--danger-border); }
 .cm-priority-use:focus-visible { outline-offset: -2px; }
 .cm-priority-hint code {
   flex: 0 0 auto; max-width: 30ch; overflow: hidden; text-overflow: ellipsis;
@@ -214,6 +214,8 @@ main > .welcome { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-
 .cm-diff-removed-line, .cm-diff-removed-line span { color: var(--diff-remove-text) !important; }
 .cm-diff-removed-line[data-no-newline="true"]::after { content: attr(data-newline-label); color: var(--muted); font-size: 10px; }
 .cm-diff-added-block { background: var(--diff-add-bg); color: var(--diff-add-text); }
+/* 点击“使用”后会被当前配置取代的新增字段以删除色标明；普通新增仍保持绿色。 */
+.cm-diff-overwritten-line { background: var(--diff-remove-bg); color: var(--diff-remove-text); }
 /* 新增预览行沿用当前 CodeMirror 默认行边距，与原文起点一致。 */
 .cm-diff-added-line { display: flex; align-items: baseline; padding: 0 2px 0 6px; }
 .cm-diff-added-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

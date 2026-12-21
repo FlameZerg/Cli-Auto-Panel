@@ -34,3 +34,5 @@ backups/
 *.7z
 .coderabbit.yaml
 AGENTS.md
+sync-to-public.bat
+sync-to-public.ps1
