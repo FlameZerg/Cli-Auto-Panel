@@ -12,6 +12,7 @@ mod merge_policy;
 mod merge_toml;
 pub mod model;
 mod planner;
+#[cfg(windows)]
 mod powershell;
 mod profile_editor;
 mod preview_fields;
@@ -19,6 +20,7 @@ mod rename_service;
 mod repository;
 mod state;
 mod storage_schema;
+mod zsh_profile;
 
 use model::*;
 use std::{collections::HashMap, path::{Path, PathBuf}};
@@ -50,10 +52,23 @@ impl Engine {
     pub fn open() -> Result<Self> {
         let user = dirs::home_dir().ok_or("无法确定当前用户目录。")?;
         let local = dirs::data_local_dir().ok_or("无法确定当前用户应用数据目录。")?;
+        #[cfg(windows)]
+        let (shell_profile, profile) = (ShellProfile::PowerShell,
+            user.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"));
+        #[cfg(target_os = "macos")]
+        let (shell_profile, profile) = {
+            let directory = std::env::var_os("ZDOTDIR").map(PathBuf::from).unwrap_or_else(|| user.clone());
+            if !directory.is_absolute() { return Err("ZDOTDIR 必须是绝对路径。".into()); }
+            if !directory.is_dir() { return Err(format!("ZDOTDIR 不存在：{}", directory.display())); }
+            (ShellProfile::Zsh, directory.join(".zshrc"))
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let (shell_profile, profile) = (ShellProfile::Unsupported, user.join(".zshrc"));
         let codex_home = config_root("CODEX_HOME", user.join(".codex"))?;
         let claude_home = config_root("CLAUDE_CONFIG_DIR", user.join(".claude"))?;
         let paths = Paths {
-            profile: user.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+            profile,
+            shell_profile,
             // 别名配置直接放在实际配置根目录，不再依赖私有盘符或 ccs 子目录。
             codex_root: codex_home.clone(),
             claude_root: claude_home,
@@ -65,12 +80,12 @@ impl Engine {
     }
 
     fn ast(&mut self) -> Result<(String, AstResult)> {
-        let (text, bytes, _) = profile_editor::read(&self.paths.profile)?;
+        let (text, bytes, _) = profile_editor::read(&self.paths.profile, self.paths.shell_profile)?;
         let hash = files::hash(&bytes);
         if let Some((previous, ast)) = &self.ast_cache {
             if previous == &hash { return Ok((hash, ast.clone())); }
         }
-        let ast = profile_editor::parse(&text.value)?;
+        let ast = profile_editor::parse(&text.value, self.paths.shell_profile)?;
         self.ast_cache = Some((hash.clone(), ast.clone()));
         Ok((hash, ast))
     }
@@ -112,6 +127,13 @@ impl Engine {
             history_error: None,
             state, inventory, orphaned_bindings,
             profile_path: self.paths.profile.to_string_lossy().into(),
+            profile_shell: match self.paths.shell_profile {
+                ShellProfile::PowerShell => "PowerShell",
+                ShellProfile::Zsh => "zsh",
+                ShellProfile::Unsupported => "",
+            }.into(),
+            // 只有旧版面板函数需要迁移，文件名推导出的 cli-auto 命令不计入。
+            legacy_zsh_alias_count: if self.paths.shell_profile == ShellProfile::Zsh { ast.aliases.len() } else { 0 },
             // 界面提示与后端路径校验共用同一目录来源，避免前端猜测用户路径。
             codex_root: self.paths.codex_root.to_string_lossy().into(),
             claude_root: self.paths.claude_root.to_string_lossy().into(),
@@ -295,7 +317,8 @@ impl Engine {
     fn preview_text(&self, encoded: &str, path: &Path) -> Result<String> {
         let bytes = files::unpack(encoded)?;
         // 编辑仍需合法编码，删除与恢复可用备份中的原始字节。
-        Ok(match files::Text::decode(&bytes, path == self.paths.profile) {
+        Ok(match files::Text::decode(&bytes, path == self.paths.profile
+            && self.paths.shell_profile == ShellProfile::PowerShell) {
             Ok(text) => text.value,
             Err(error) => format!("无法预览正文（{} 字节）：{error}", bytes.len()),
         })

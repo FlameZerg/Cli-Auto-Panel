@@ -3,7 +3,7 @@ import { CodeEditor } from "../../components/CodeEditor";
 import { MergePrioritySelect } from "./MergePrioritySelect";
 import { useFieldPriorityActions } from "./useFieldPriorityActions";
 import { noRules, switchTemplate } from "./fieldPriority";
-import { configFilename } from "./configNames";
+import { configFilename, joinPath } from "./configNames";
 import { useMergePreview } from "../preview/useMergePreview";
 import { api } from "../../api";
 import type { BindingDraft, Bootstrap, Change, Kind } from "../../types";
@@ -81,11 +81,11 @@ export function CreateAliasForm({ kind, data, disabled, onSubmit, onDirty, onErr
           onChange={(value) => change(() => setBinding({ ...binding, mergePriority: value }))} /></label>
       </div>
       {/* 目标路径属于表单辅助信息，不进入警告和错误消息组件。 */}
-      <p className="file-path">{t("将创建 {path}", { path: `${root}\\${filename}` })}</p>
+      <p className="file-path">{t("将创建 {path}", { path: joinPath(root, filename) })}</p>
       <section className="copy-source">
         <h3>{t("从已有配置复制")}</h3>
         <select aria-label={t("选择已有文件")} value={sourceId} disabled={disabled || copying} onChange={(e) => setSourceId(e.target.value)}>
-          <option value="">{t("选择已有文件")}</option>{entries.map((c) => <option key={c.id} value={c.id}>{c.aliases.join(" / ") || c.path}</option>)}
+          <option value="">{t("选择已有文件")}</option>{entries.map((c) => <option key={c.id} value={c.id}>{c.aliases.join(" / ") || c.cliAutoCommand || c.path}</option>)}
         </select>
         <button disabled={disabled || copying || !sourceId} onClick={() => void copySource()}>
           {t(copying ? "读取中…" : "复制到草稿")}</button>
@@ -101,7 +101,7 @@ export function CreateAliasForm({ kind, data, disabled, onSubmit, onDirty, onErr
         diff={selected ? { ...merged, lineActions: priority.lineActions } : undefined} />
       <button className="primary" disabled={disabled || copying || !name.trim()}
         onClick={() => onSubmit({ type: "createAlias", kind, name: name.trim(), content,
-          templateId, mergePriority, priorityOverrides })}>{t("新建文件并注册别名")}</button>
+          templateId, mergePriority, priorityOverrides })}>{t(data.profileShell === "zsh" ? "新建配置文件" : "新建文件并注册别名")}</button>
     </div>
   );
 }

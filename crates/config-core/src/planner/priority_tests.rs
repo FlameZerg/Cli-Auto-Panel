@@ -19,7 +19,8 @@ impl Sandbox {
 
     fn open(&self) -> Engine {
         let paths = Paths {
-            profile: self.0.join("profile.ps1"), codex_root: self.0.join("codex"),
+            profile: self.0.join("profile.ps1"), shell_profile: crate::model::ShellProfile::PowerShell,
+            codex_root: self.0.join("codex"),
             claude_root: self.0.join("claude"), codex_base: self.0.join("codex/config.toml"),
             data: self.0.join("data"),
         };

@@ -37,17 +37,22 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
   });
   const filename = draft && fileName(configPath(entry, draft.name));
   const rename = !!draft && draft.name !== configName(entry);
+  const mac = data.profileShell === "zsh";
+  const needsMigration = mac && entry.aliases.length > 0;
   const commands = entry.aliases
     .map((alias) => rename ? `${alias.slice(0, alias.indexOf("-") + 1)}${draft?.name}` : alias);
-  const filenameHint = t("保存文件名：{filename}；命令：{commands}", { filename: filename || "",
-    commands: commands.join(" / ") || t("无关联命令") });
+  // macOS 的命令归属由启动器确认，区分文件名预览和已存在的 PowerShell 入口。
+  const filenameHint = mac
+    ? t("保存文件名：{filename}。命令由 cli-auto 注册和启动。", { filename: filename || "" })
+    : t("保存文件名：{filename}；命令：{commands}", { filename: filename || "",
+      commands: commands.join(" / ") || t("无关联命令") });
   return <div className="form-section">
     {/* 别名标题及产品标签已在列表中呈现，右侧直接显示文件与编辑控件。 */}
     <p className="file-path" title={entry.path}>{entry.path}</p>
     <InlineNotice messages={[entry.error, ...(draft?.notices ?? [])]} tone="error" />
     {draft && <>
       <div className="form-row">
-        <label>{t("文件名称后缀")}<input value={draft.name} disabled={disabled}
+        <label>{t("文件名称后缀")}<input value={draft.name} disabled={disabled || needsMigration}
           placeholder={t("支持中文、字母、数字、点、短横线、下划线")}
           onChange={(e) => onChange({ ...draft, name: e.target.value })} /></label>
       </div>
@@ -72,14 +77,14 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
       <EditorActions editor={priority.editor} kind={entry.kind} draft={draft} disabled={disabled}
         onSave={onSave} onPreview={onPreview} />
     </>}
-    <section className="file-actions">
-      <h3>{t("别名与文件操作")}</h3>
-      {entry.aliases.map((alias) => <button key={alias} disabled={disabled} className="danger-outline"
+    {!needsMigration && <section className="file-actions">
+      <h3>{t(mac ? "配置文件操作" : "别名与文件操作")}</h3>
+      {!mac && entry.aliases.map((alias) => <button key={alias} disabled={disabled} className="danger-outline"
         onClick={() => onRemoveAlias(alias)}>{t("仅移除 {alias}", { alias })}</button>)}
-      {entry.error || !draft || draft.notices.length > 0 ? <button className="danger-outline"
+      {mac || entry.error || !draft || draft.notices.length > 0 ? <button className="danger-outline"
         disabled={disabled} onClick={onForget}>{t("移除管理记录")}</button> : null}
       {entry.hash && !entry.error && <button className="danger" disabled={disabled} onClick={onDelete}>
-        {t("真实删除此文件及所有关联别名")}</button>}
-    </section>
+        {t(mac ? "删除配置源文件" : "真实删除此文件及所有关联别名")}</button>}
+    </section>}
   </div>;
 }

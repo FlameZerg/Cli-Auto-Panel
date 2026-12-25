@@ -1,6 +1,6 @@
 use crate::{
     files,
-    model::{AstResult, ConfigEntry, Inventory, InventoryWarning, Kind, PanelState, Paths, Result},
+    model::{AstResult, ConfigEntry, Inventory, InventoryWarning, Kind, PanelState, Paths, Result, ShellProfile},
 };
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 
@@ -16,7 +16,9 @@ pub fn normalized(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn key(path: &Path) -> String {
-    files::hash(path.to_string_lossy().to_lowercase().as_bytes())
+    let value = path.to_string_lossy();
+    if cfg!(windows) { files::hash(value.to_lowercase().as_bytes()) }
+    else { files::hash(value.as_bytes()) }
 }
 
 pub(crate) fn filename(kind: Kind, name: &str) -> String {
@@ -34,10 +36,31 @@ pub(crate) fn suffix(kind: Kind, name: &str) -> Option<&str> {
     name.strip_prefix(prefix)?.strip_suffix(extension).filter(|suffix| !suffix.is_empty())
 }
 
+// 与 cli-auto 的 macOS 源文件发现规则一致，跳过默认、备份和临时文件。
+pub(crate) fn cli_auto_command(kind: Kind, name: &str) -> Option<String> {
+    let prefix = match kind { Kind::Codex => "codex", Kind::Claude => "claude" };
+    let lower = name.to_ascii_lowercase();
+    if lower == "auto" || (kind == Kind::Claude && lower == "local")
+        || matches!(lower.rsplit('.').next(), Some("tmp" | "bak" | "backup" | "old"))
+        || name.split(['.', '-']).any(str::is_empty)
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let command = format!("{prefix}-{name}");
+    (command.chars().count() <= 128).then_some(command)
+}
+
 fn in_root(paths: &Paths, resolved: &Path, kind: Kind) -> Result<bool> {
     let root = match kind { Kind::Codex => &paths.codex_root, Kind::Claude => &paths.claude_root };
     let real_root = fs::canonicalize(root)
         .map_err(|e| format!("受管目录不可用 {}：{e}", root.display()))?;
+    // 从别名会话打开面板时，不能把启动器的运行副本当作新的配置源目录。
+    if paths.shell_profile == ShellProfile::Zsh && real_root.iter().any(|part| {
+        matches!(part.to_string_lossy().to_ascii_lowercase().as_str(),
+            ".codex-alias" | ".claude-alias" | ".cli-auto-filtered")
+    }) {
+        return Err("请使用 cli-auto 的共享配置根目录打开面板，不能在别名运行目录中管理源文件。".into());
+    }
     Ok(resolved.parent() == Some(real_root.as_path()))
 }
 
@@ -80,7 +103,7 @@ pub fn inventory(paths: &Paths, ast: &AstResult, state: &PanelState) -> Inventor
         let id = key(&path);
         let entry = groups.entry(id.clone()).or_insert_with(|| ConfigEntry {
             id: id.clone(), path: path.to_string_lossy().to_string(), kind,
-            aliases: Vec::new(), hash: None, error,
+            aliases: Vec::new(), cli_auto_command: None, hash: None, error,
         });
         if !name.is_empty() { entry.aliases.push(name); }
         if entry.kind != kind {
@@ -91,6 +114,11 @@ pub fn inventory(paths: &Paths, ast: &AstResult, state: &PanelState) -> Inventor
             match files::read(&path) {
                 Ok(Some((bytes, identity))) => {
                     entry.hash = Some(files::hash(&bytes));
+                    // 安装器会拒绝空文件。保留编辑入口，修复后再显示候选命令。
+                    if paths.shell_profile == ShellProfile::Zsh && !bytes.is_empty() {
+                        entry.cli_auto_command = path.file_name().and_then(|s| s.to_str())
+                            .and_then(|file| suffix(kind, file)).and_then(|name| cli_auto_command(kind, name));
+                    }
                     if let Some(other) = identities.insert(identity, id.clone()) {
                         if other != id {
                             hard_links.extend([other, id]);

@@ -12,13 +12,14 @@ interface Props {
   busy: boolean;
   error: string;
   deleting: boolean;
+  migrating: boolean;
   editor: PreviewEditor | null;
   onEdit: (path: string, content: string) => void;
   onCommit: () => void;
   onClose: () => void;
 }
 
-export function PreviewDialog({ preview, busy, error, editor, deleting, onEdit, onCommit, onClose }: Props) {
+export function PreviewDialog({ preview, busy, error, editor, deleting, migrating, onEdit, onCommit, onClose }: Props) {
   const { t } = useI18n();
   const source = (value: Preview["priorityChanges"][number]["before"]) =>
     value ? t(value === "current" ? "使用当前配置" : "使用通用配置") : t("跟随文件优先级");
@@ -30,9 +31,10 @@ export function PreviewDialog({ preview, busy, error, editor, deleting, onEdit, 
     <Modal wide title={preview.label} onClose={() => !busy && onClose()} footer={
       <><button disabled={busy} onClick={onClose}>{t("返回编辑")}</button>
         <button className={deleting ? "danger" : "primary"} disabled={busy} onClick={onCommit}>
-          {t(busy ? "正在提交…" : deleting ? "确认删除" : "保存并同步")}
+          {t(busy ? "正在提交…" : migrating ? "确认迁移" : deleting ? "确认删除" : "保存并同步")}
         </button></>
     }>
+      {migrating && <p>{t("迁移将移除旧版面板函数并保留配置源。请先补齐依赖默认 config.toml 的设置。迁移后新开终端，在 cli-auto 目录执行 source ./install-macos.zsh。")}</p>}
       <InlineNotice messages={preview.notices} />
       <InlineNotice messages={[error]} tone="error" />
       {/* 规则属于绑定元数据，单独列出文件、完整字段及来源变化。 */}

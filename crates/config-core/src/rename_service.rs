@@ -13,17 +13,14 @@ pub(crate) fn relocate(
     let source = discovery::managed_path(paths, Path::new(&entry.path), entry.kind)?;
     let original_filename = source.file_name().and_then(|name| name.to_str()).ok_or("配置文件名无效。")?;
     if discovery::suffix(entry.kind, original_filename) == Some(name) { return Ok(()); }
-    profile_editor::validate_name(name)?;
-    if name.eq_ignore_ascii_case("auto") {
-        return Err("auto 名称属于现有启动器管理入口，不能覆盖。".into());
-    }
+    alias_service::validate_source_name(paths, ast, entry.kind, name)?;
     let filename = discovery::filename(entry.kind, name);
     let target = discovery::managed_path(paths, &source.with_file_name(&filename), entry.kind)?;
     alias_service::ensure_unmanaged_paths_clear(ast, entry)?;
     let aliases = alias_service::references(ast, entry);
-    profile_editor::editable(ast, profile)?;
+    profile_editor::editable(ast, profile, paths.shell_profile)?;
     let target_text = target.to_string_lossy();
-    let updated = profile_editor::relocate(profile, ast, &aliases, name, &target_text)?;
+    let updated = profile_editor::relocate(profile, ast, &aliases, name, &target_text, paths.shell_profile)?;
     if updated != profile { alias_service::plan_profile(paths, plan, &updated)?; }
     let (created, removed) = move_document(paths, plan, inventory, entry, &source, &target)?;
     let id = discovery::key(&target);
@@ -49,7 +46,7 @@ fn move_document(
 ) -> Result<(FileChange, FileChange)> {
     let id = discovery::key(target);
     if id == entry.id {
-        return Err("Windows 不区分路径大小写；仅调整大小写请先改为其他名称，再改为目标名称。".into());
+        return Err("当前文件系统无法区分这两个目标路径；请先改为其他名称，再改为目标名称。".into());
     }
     if inventory.configs.iter().any(|config| config.id == id)
         || plan.after_state.bindings.iter().any(|binding| binding.config_id == id) {

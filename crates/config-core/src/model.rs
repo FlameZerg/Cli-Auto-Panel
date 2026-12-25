@@ -10,6 +10,13 @@ pub enum Kind {
     Claude,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellProfile {
+    PowerShell,
+    Zsh,
+    Unsupported,
+}
+
 // 缺省保持既有的手动配置优先；未知优先级由反序列化直接拒绝。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +125,8 @@ pub struct AstResult {
     pub aliases: Vec<Alias>,
     #[serde(default, rename = "unmanagedPaths")]
     pub unmanaged_paths: Vec<String>,
+    #[serde(default, rename = "unmanagedNames")]
+    pub unmanaged_names: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -129,6 +138,9 @@ pub struct ConfigEntry {
     pub path: String,
     pub kind: Kind,
     pub aliases: Vec<String>,
+    // 按文件名推导的候选命令，不能当作已注册的 shell 函数操作。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_auto_command: Option<String>,
     pub hash: Option<String>,
     pub error: Option<String>,
 }
@@ -164,6 +176,7 @@ impl InventoryWarning {
 #[derive(Clone)]
 pub struct Paths {
     pub profile: PathBuf,
+    pub shell_profile: ShellProfile,
     pub codex_root: PathBuf,
     pub claude_root: PathBuf,
     pub codex_base: PathBuf,
@@ -203,6 +216,8 @@ pub enum Change {
         priority_overrides: Option<Vec<PriorityOverride>>,
     },
     RemoveAlias { name: String },
+    // macOS 只迁移旧面板登记的函数，命令发布由 cli-auto 的安装器负责。
+    MigrateZshAliases,
     DeleteConfig { id: String, expected_hash: String },
     ForgetConfig { id: String },
     RemoveOrphanedBinding { config_id: String, template_id: String },
@@ -386,6 +401,8 @@ pub struct Bootstrap {
     pub history: Vec<HistoryEntry>,
     pub history_error: Option<String>,
     pub profile_path: String,
+    pub profile_shell: String,
+    pub legacy_zsh_alias_count: usize,
     // 返回实际受管目录，供新建和导入界面显示。
     pub codex_root: String,
     pub claude_root: String,

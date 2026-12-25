@@ -14,7 +14,8 @@ export function previewEditor(data: Bootstrap, preview: Preview, change: Change 
   const entry = data.inventory.configs.find((config) => config.id === change.id);
   if (!entry) return null;
   const path = configPath(entry, change.name);
-  const normalize = (value: string) => value.replace(/\//g, "\\").toLowerCase();
+  const normalize = (value: string) => data.profileShell === "PowerShell"
+    ? value.replace(/\\/g, "/").toLowerCase() : value;
   const file = preview.files.find((file) => file.action !== "真实删除" && normalize(file.path) === normalize(path));
   return file ? { path: file.path, kind: entry.kind } : null;
 }

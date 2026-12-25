@@ -1,22 +1,36 @@
 use crate::{
     files::{self, Text},
-    model::{Alias, AstResult, Kind, Result},
-    powershell,
+    model::{Alias, AstResult, Kind, Result, ShellProfile},
 };
 use std::path::Path;
 
 const BEGIN: &str = "# >>> CLI 通用配置面板管理的别名";
 const END: &str = "# <<< CLI 通用配置面板管理的别名";
 
-pub fn parse(text: &str) -> Result<AstResult> {
-    let result = powershell::helper(&serde_json::json!({ "action": "parse", "text": text }))
-        .map_err(|e| format!("无法解析 profile 语法结构：{e}"))?;
-    serde_json::from_value(result).map_err(|error| format!("profile 语法结构解析失败：{error}"))
+pub fn parse(text: &str, shell: ShellProfile) -> Result<AstResult> {
+    match shell {
+        ShellProfile::PowerShell => {
+            #[cfg(windows)]
+            {
+                let result = crate::powershell::helper(&serde_json::json!({ "action": "parse", "text": text }))
+                    .map_err(|e| format!("无法解析 profile 语法结构：{e}"))?;
+                serde_json::from_value(result).map_err(|error| format!("profile 语法结构解析失败：{error}"))
+            }
+            #[cfg(not(windows))]
+            { Err("PowerShell profile 仅支持 Windows。".into()) }
+        }
+        ShellProfile::Zsh => crate::zsh_profile::parse(text),
+        ShellProfile::Unsupported => Err("当前系统暂不支持 shell profile 别名管理。".into()),
+    }
 }
 
-pub fn read(path: &Path) -> Result<(Text, Vec<u8>, String)> {
-    let (bytes, identity) = files::read(path)?.ok_or("指定的 PowerShell profile 不存在。")?;
-    let text = Text::decode(&bytes, true)?;
+pub fn read(path: &Path, shell: ShellProfile) -> Result<(Text, Vec<u8>, Option<String>)> {
+    let (bytes, identity) = match files::read(path)? {
+        Some((bytes, identity)) => (bytes, Some(identity)),
+        None if shell == ShellProfile::Zsh => (Vec::new(), None),
+        None => return Err("指定的 PowerShell profile 不存在。".into()),
+    };
+    let text = Text::decode(&bytes, shell == ShellProfile::PowerShell)?;
     Ok((text, bytes, identity))
 }
 
@@ -30,9 +44,9 @@ pub fn editable_kind(ast: &AstResult) -> Result<()> {
     Ok(())
 }
 
-pub fn editable(ast: &AstResult, text: &str) -> Result<()> {
+pub fn editable(ast: &AstResult, text: &str, shell: ShellProfile) -> Result<()> {
     editable_kind(ast)?;
-    if text.contains("# SIG # Begin signature block") {
+    if shell == ShellProfile::PowerShell && text.contains("# SIG # Begin signature block") {
         return Err("profile 带有数字签名，自动修改会破坏签名，已停止。".into());
     }
     Ok(())
@@ -56,9 +70,13 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-pub fn append(text: &str, ast: &AstResult, aliases: &[(String, String, Kind)]) -> Result<String> {
-    editable(ast, text)?;
+pub fn append(text: &str, ast: &AstResult, aliases: &[(String, String, Kind)], shell: ShellProfile) -> Result<String> {
+    editable(ast, text, shell)?;
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // macOS 的命令由 cli-auto 注册，面板不再生成同名 zsh 函数。
+    if shell != ShellProfile::PowerShell {
+        return Err("当前系统暂不支持 shell profile 别名管理。".into());
+    }
     let mut lines = Vec::new();
     for (name, path, kind) in aliases {
         if ast.aliases.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
@@ -85,7 +103,7 @@ pub fn append(text: &str, ast: &AstResult, aliases: &[(String, String, Kind)]) -
         }
         _ => return Err("profile 存在重复或不完整的管理区域标记。".into()),
     };
-    let after = ensure_valid(&updated)?;
+    let after = ensure_valid(&updated, shell)?;
     for (name, path, kind) in aliases {
         if !after.aliases.iter().any(|a| &a.name == name && &a.path == path && &a.kind == kind) {
             return Err("新注册未出现在顶层语法结构中，可能存在无效的管理标记，已停止。".into());
@@ -112,8 +130,11 @@ fn byte_offset(text: &str, offset: usize) -> Result<usize> {
     if units == offset { Ok(text.len()) } else { Err("profile 字符偏移不合法。".into()) }
 }
 
-pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias]) -> Result<String> {
-    editable(ast, text)?;
+pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias], shell: ShellProfile) -> Result<String> {
+    if shell != ShellProfile::PowerShell {
+        return Err("macOS 命令由 cli-auto 管理，请先预览迁移旧版面板别名。".into());
+    }
+    editable(ast, text, shell)?;
     let mut ranges: Vec<(usize, usize)> = aliases.iter().map(|a| {
         Ok((byte_offset(text, a.start)?, byte_offset(text, a.end)?))
     }).collect::<Result<_>>()?;
@@ -127,7 +148,7 @@ pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias]) -> Result<String> 
         updated.replace_range(start..end, "");
         last_start = start;
     }
-    let after = ensure_valid(&updated)?;
+    let after = ensure_valid(&updated, shell)?;
     // 语法错误标记不阻断（原始文本可能本就带错误行，删除后仍保留），仅在
     // 解析成功时才校验“删掉的别名确实从顶层消失了”。
     if after.errors.is_empty()
@@ -139,7 +160,7 @@ pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias]) -> Result<String> 
 
 // 复用已校验的静态注册生成逻辑，所有共享入口只替换后缀并保留启动器类型。
 pub fn relocate(
-    text: &str, ast: &AstResult, aliases: &[Alias], name: &str, target: &str,
+    text: &str, ast: &AstResult, aliases: &[Alias], name: &str, target: &str, shell: ShellProfile,
 ) -> Result<String> {
     if aliases.is_empty() { return Ok(text.into()); }
     let mut names = std::collections::HashSet::new();
@@ -159,15 +180,15 @@ pub fn relocate(
         }
         Ok((command, target.to_owned(), alias.kind))
     }).collect::<Result<Vec<_>>>()?;
-    let removed = remove(text, ast, aliases)?;
-    let remaining = parse(&removed)?;
-    append(&removed, &remaining, &registrations)
+    let removed = remove(text, ast, aliases, shell)?;
+    let remaining = parse(&removed, shell)?;
+    append(&removed, &remaining, &registrations, shell)
 }
 
 // 写入前的自检：语法错误沿用“标记不阻断”策略——只要本次编辑没有引入新错误即可落盘。
 // warnings（动态注册/重复别名）出现即拒绝，这两类无法安全确定编辑范围。
-fn ensure_valid(text: &str) -> Result<AstResult> {
-    let result = parse(text)?;
+fn ensure_valid(text: &str, shell: ShellProfile) -> Result<AstResult> {
+    let result = parse(text, shell)?;
     if !result.warnings.is_empty() {
         return Err("更新后的 profile 含动态注册或重复别名，未写入文件。".into());
     }

@@ -15,6 +15,7 @@ export function Sidebar({ data, selectedTemplate, disabled, busy, page, drag,
   onNewTemplate, onTemplate, onPage, onSettings }: Props) {
   const { theme, toggle, language, setLanguage, t } = useTheme();
   const themeAction = t(theme === "light" ? "切换为暗色主题" : "切换为浅色主题");
+  const createLabel = t(data?.profileShell === "zsh" ? "新建别名配置" : "新建别名与文件");
   // 绑定数一次建立索引，避免每个模板在每次呈现时重扫全部绑定。
   const counts = useMemo(() => {
     const result = new Map<string, number>();
@@ -23,9 +24,9 @@ export function Sidebar({ data, selectedTemplate, disabled, busy, page, drag,
   }, [data?.state.bindings]);
   return <aside className="sidebar">
     <div className="brand"><span className="brand-mark">CLI</span><div><strong>Auto Panel</strong><small>{t("本地配置工作台")}</small></div></div>
-    <button className="sidebar-create" disabled={disabled} aria-label={t("新建别名与文件")}
-      title={t("新建别名与文件")} onClick={() => onPage("create")}>
-      <Icon name="plus" /><span>{t("新建别名与文件")}</span><Icon name="arrow" size={16} />
+    <button className="sidebar-create" disabled={disabled} aria-label={createLabel}
+      title={createLabel} onClick={() => onPage("create")}>
+      <Icon name="plus" /><span>{createLabel}</span><Icon name="arrow" size={16} />
     </button>
     <nav aria-label={t("本地配置工作台")}>
       <div className="nav-section"><span>{t("通用配置")}</span>

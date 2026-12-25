@@ -288,6 +288,12 @@ export function App() {
   async function commitPlan(plan: Preview, change: Change) {
     let result: Bootstrap;
     let warnings: string[] = [];
+    // cli-auto 仅在刷新时发现源文件的增删和改名，修改正文无需重装。
+    const refreshAliases = data?.profileShell === "zsh" && (change.type === "migrateZshAliases"
+      || plan.files.some((file) => file.path !== data.profilePath && (file.action === "新建" || file.action === "真实删除")));
+    const notices = refreshAliases
+      ? [...plan.notices, t("请新开 zsh 终端，在 cli-auto 目录执行 source ./install-macos.zsh 并核对注册结果。")]
+      : plan.notices;
     try {
       const outcome = await api.commit(plan.id);
       warnings = outcome.warnings;
@@ -296,7 +302,7 @@ export function App() {
         setData(null); clearPreview();
         if (change.type !== "removeOrphanedBinding") setDirty(false);
         setError([t("操作已落盘，但未能获取最新清单。请刷新清单，无需重复保存。"), outcome.refreshError].filter(Boolean).join("；"));
-        setOperationWarnings([...plan.notices, ...warnings]);
+        setOperationWarnings([...notices, ...warnings]);
         return;
       }
       result = outcome.snapshot;
@@ -322,8 +328,11 @@ export function App() {
         if (!target) throw new Error(t("保存后的配置未出现在清单中，请刷新清单。"));
         await loadEntry(target, result);
       } else if (change.type === "createAlias") {
-        const target = result.inventory.configs.find((c) => c.aliases.includes(`${change.kind}-${change.name}`));
+        const command = `${change.kind}-${change.name}`;
+        const target = result.inventory.configs.find((c) => result.profileShell === "zsh"
+          ? c.cliAutoCommand === command : c.aliases.includes(command));
         if (target) await loadEntry(target, result);
+        else if (result.profileShell === "zsh") throw new Error(t("保存后的配置未出现在清单中，请刷新清单。"));
       } else if (change.type !== "removeOrphanedBinding") {
         setSelected(null); setPage("welcome"); setConfigDraft(null); setTemplateDraft(null);
       }
@@ -331,7 +340,7 @@ export function App() {
       // 手动重载入口已移除，读取失败统一指向现有的清单刷新入口。
       throw new Error(t("操作已落盘，但编辑内容读取失败：{error}。请刷新清单，无需重复提交。", { error: String(failure) }));
     } finally {
-      setOperationWarnings([...plan.notices, ...warnings]);
+      setOperationWarnings([...notices, ...warnings]);
     }
   }
 
@@ -419,6 +428,12 @@ export function App() {
       <header className="topbar"><div><h1>{t("通用配置管理")}</h1></div><div className="topbar-actions">
         {dirty && <span className="draft-indicator">{t("草稿未保存")}</span>}
         <button ref={refreshButton} disabled={isBusy || organizing} onClick={refresh}>{t("刷新清单")}</button></div></header>
+      {/* 旧版函数会遮蔽同名启动器，迁移前必须展示 .zshrc 的实际差异。 */}
+      {data && data.legacyZshAliasCount > 0 && <InlineNotice
+        messages={[t("检测到 {count} 个旧版 zsh 函数，会绕过 cli-auto 的配置隔离。迁移后需在新终端刷新命令。",
+          { count: data.legacyZshAliasCount })]}
+        actions={<button disabled={disabled || dirty} onClick={() => applyChange({ type: "migrateZshAliases" }, true)}>
+          {t("预览迁移")}</button>} />}
       {statusSummary && <StatusNotices summary={statusSummary} tone={statusTone}>
         <InlineNotice messages={statusMessages} tone={statusTone}
           actions={data?.pendingRecovery
@@ -433,7 +448,7 @@ export function App() {
           }} />}
       </StatusNotices>}
       {!data ? <div className="welcome"><h2>{t(isBusy ? "正在读取本地配置…" : "面板尚未就绪")}</h2>
-        <p>{t("需要读取指定的 PowerShell profile。不会执行其中的命令，也不会自动改写已有配置。")}</p>
+        <p>{t("需要读取指定的 shell profile。不会执行其中的命令，也不会自动改写已有配置。")}</p>
         {!isBusy && <button onClick={refresh}>{t("重试读取")}</button>}</div> :
         <div className="workspace">
           <section className="config-column">
@@ -471,7 +486,9 @@ export function App() {
             {page === "welcome" && <div className="welcome"><span className="welcome-label">{kind === "codex" ? "TOML" : "JSON"}</span>
               <h2>{t("一份偏好，多份配置")}</h2><p>{t("从左侧选择配置文件，或创建一份通用配置。")}</p>
               <div className="welcome-steps"><div><b>01</b>{t("编辑通用片段")}</div><div><b>02</b>{t("为文件选择模板")}</div><div><b>03</b>{t("保存并同步")}</div></div>
-              <p className="muted">{t("新建 / 删除别名会精确维护 PowerShell profile；已有终端与会话不会被重载或终止。")}</p></div>}
+              <p className="muted">{t(data.profileShell === "zsh"
+                ? "新建、改名或删除配置源后，请在 cli-auto 目录执行 source ./install-macos.zsh 刷新命令。"
+                : "新建 / 删除别名只维护 shell profile 中对应的受管入口；已有终端与会话不会被重载或终止。")}</p></div>}
             {page === "template" && templateDraft && <TemplateEditor draft={templateDraft}
               references={data.state.bindings.filter((b) => b.templateId === templateDraft.id).length}
               orphaned={data.orphanedBindings.filter((binding) => binding.templateId === templateDraft.id)}
@@ -498,19 +515,21 @@ export function App() {
               <InlineNotice tone="error" messages={[data.historyError]} />
               {!data.historyError && data.history.map((history) => <div className="history-row" key={history.id}><div><strong>{history.label}</strong>
                 <small>{history.legacy ? t("旧版备份 · ") : ""}{new Date(history.createdAt).toLocaleString(language === "zh" ? "zh-CN" : "en-US")}</small></div>
-                <button disabled={disabled || !history.canRestore} onClick={() => applyChange({ type: "restoreBackup", id: history.id })}>
+                <button disabled={disabled || !history.canRestore} onClick={() => applyChange(
+                  { type: "restoreBackup", id: history.id }, data.profileShell === "zsh")}>
                   {t(history.canRestore ? "恢复此操作" : "后续已有修改")}</button></div>)}
               {!data.historyError && !data.history.length && <p className="empty-small">{t("尚无已完成操作的备份。首次保存时自动创建。")}</p>}</div>}
             </Suspense></ModuleBoundary>
           </section>
         </div>}
-      <footer className="app-footer">{data && <span title={data.profilePath}>PowerShell: {data.profilePath}</span>}
+      <footer className="app-footer">{data && <span title={data.profilePath}>{t("Shell profile")}: {data.profileShell} · {data.profilePath}</span>}
         <ZoomControls /></footer>
     </main>
     {settings && <Preferences onClose={() => setSettings(false)} />}
     {preview && <ModuleBoundary onClose={closePreview}><Suspense fallback={<Modal title={t("查看差异")} onClose={closePreview}>
       <p role="status">{t("编辑器加载中…")}</p></Modal>}><PreviewDialog preview={preview} busy={isBusy} error={error}
       editor={data ? previewEditor(data, preview, preparedChange) : null}
+      migrating={preparedChange?.type === "migrateZshAliases"}
       deleting={preparedChange?.type === "deleteConfig" || preparedChange?.type === "deleteTemplate"
         || preparedChange?.type === "forgetConfig" || preparedChange?.type === "removeOrphanedBinding"}
       onEdit={editPreview}

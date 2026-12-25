@@ -48,10 +48,19 @@ pub fn identity(file: &File, path: &Path) -> Result<String> {
         }
         Ok(format!("{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|error| format!("无法确认文件身份 {}：{error}", path.display()))?;
+        if metadata.nlink() > 1 {
+            return Err(format!("文件存在多个硬链接，原子替换可能拆分引用，已禁止管理：{}", path.display()));
+        }
+        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = file;
-        Ok(path.to_string_lossy().to_lowercase())
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 

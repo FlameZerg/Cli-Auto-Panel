@@ -77,7 +77,7 @@ function ConfigCard({ config, data, groups, groupId, disabled, selected, draggin
   const modified = binding && binding.lastHash !== config.hash;
   const health = config.error ? "读取错误" : modified ? "外部已修改" : stale || !binding ? "未同步" : "已同步";
   const warning = !!config.error || modified || stale;
-  const commands = config.aliases.join(" / ");
+  const commands = config.aliases.join(" / ") || config.cliAutoCommand;
   const filename = fileName(config.path);
   const label = commands || filename;
 

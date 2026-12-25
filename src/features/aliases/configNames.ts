@@ -1,11 +1,12 @@
 import type { ConfigEntry } from "../../types";
 
 export function configMatches(entry: ConfigEntry, query: string): boolean {
-  return `${entry.aliases.join(" ")} ${entry.path}`.toLowerCase().includes(query);
+  const commands = entry.aliases.join(" ") || entry.cliAutoCommand || "";
+  return `${commands} ${entry.path}`.toLowerCase().includes(query);
 }
 
 export function fileName(path: string): string {
-  return path.split(/[\\/]/).at(-1) || path;
+  return (path.startsWith("/") ? path.split("/") : path.split(/[\\/]/)).at(-1) || path;
 }
 
 export function configFilename({ kind }: Pick<ConfigEntry, "kind">, name: string): string {
@@ -13,8 +14,16 @@ export function configFilename({ kind }: Pick<ConfigEntry, "kind">, name: string
 }
 
 export function configPath(entry: ConfigEntry, name: string): string {
-  const separator = Math.max(entry.path.lastIndexOf("\\"), entry.path.lastIndexOf("/"));
+  const separator = entry.path.startsWith("/")
+    ? entry.path.lastIndexOf("/")
+    : Math.max(entry.path.lastIndexOf("\\"), entry.path.lastIndexOf("/"));
   return entry.path.slice(0, separator + 1) + configFilename(entry, name);
+}
+
+export function joinPath(root: string, child: string): string {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  const separator = root.startsWith("/") ? "/" : "\\";
+  return `${trimmed}${separator}${child}`;
 }
 
 export function configName(entry: ConfigEntry): string {

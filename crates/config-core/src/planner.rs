@@ -74,7 +74,10 @@ fn add_guard(plan: &mut ApplyPlan, guard: FileChange) -> Result<()> {
 
 fn check_output(paths: &Paths, plan: &mut ApplyPlan, kind: Kind, content: &str) -> Result<()> {
     validate(kind, content)?;
-    if kind == Kind::Codex {
+    // cli-auto 在 macOS 只从别名源发布独立配置，基础 TOML 不属于此次写入的依赖。
+    if paths.shell_profile == ShellProfile::Zsh {
+        if content.is_empty() { return Err("cli-auto 无法注册空文件，请填写配置或应用通用配置。".into()); }
+    } else if kind == Kind::Codex {
         if let Some(guard) = compatibility::inspect_codex(paths)? { add_guard(plan, guard)?; }
     }
     Ok(())
@@ -234,7 +237,9 @@ fn create_alias(
     }
     replace_binding(plan, &id, &path, selected.as_ref(), files::hash(output.as_bytes()), overrides, priority_overrides, merge_priority);
     plan.identity_changes.push(ConfigIdentityChange { before: None, after: Some(id) });
-    plan.label = "新建配置文件并注册别名".into();
+    plan.label = if paths.shell_profile == ShellProfile::Zsh {
+        "新建别名配置源".into()
+    } else { "新建配置文件并注册别名".into() };
     Ok(())
 }
 
@@ -299,15 +304,16 @@ pub fn prepare(
     let (profile, guards) = if metadata_only {
         (String::new(), Vec::new())
     } else {
-        let (profile, bytes, identity) = crate::profile_editor::read(&paths.profile)?;
+        let (profile, bytes, identity) = crate::profile_editor::read(&paths.profile, paths.shell_profile)?;
         if files::hash(&bytes) != profile_hash {
             return Err("准备过程中 profile 已变化，请刷新清单后重试。".into());
         }
         let encoded = files::pack(&bytes);
-        (profile.value, vec![FileChange {
+        let changes = identity.map(|before_identity| vec![FileChange {
             path: paths.profile.clone(), before: Some(encoded.clone()), after: Some(encoded),
-            before_identity: Some(identity),
-        }])
+            before_identity: Some(before_identity),
+        }]).unwrap_or_default();
+        (profile.value, changes)
     };
     let mut plan = ApplyPlan {
         format_version: 2,
@@ -349,18 +355,26 @@ pub fn prepare(
             alias_service::remove_alias(paths, &mut plan, ast, &profile, entry, &name)?;
             plan.label = format!("移除别名入口 {name}");
         }
+        Change::MigrateZshAliases =>
+            alias_service::migrate_zsh_aliases(paths, &mut plan, &profile, inventory)?,
         Change::DeleteConfig { id, expected_hash } => {
             let entry = config(inventory, &id)?;
             alias_service::delete_config(paths, &mut plan, ast, &profile, entry, &expected_hash)?;
             let filename = binding_recovery::filename(&entry.path).unwrap_or_else(|| entry.path.clone());
-            plan.label = format!("删除「{filename}」及关联别名");
+            plan.label = if paths.shell_profile == ShellProfile::Zsh {
+                format!("删除配置源「{filename}」")
+            } else { format!("删除「{filename}」及关联别名") };
         }
         Change::ForgetConfig { id } => {
             let entry = config(inventory, &id)?;
             let aliases = alias_service::forget_config(paths, &mut plan, ast, &profile, entry)?;
             let filename = binding_recovery::filename(&entry.path).unwrap_or_else(|| entry.path.clone());
             plan.label = format!("移除「{filename}」的管理记录");
-            plan.notices.push(format!("将清理导入记录、模板绑定和分组归属，并移除 {} 个面板内别名。保留原路径中的文件。", aliases.len()));
+            if paths.shell_profile == ShellProfile::Zsh {
+                plan.notices.push("将清理面板记录、模板绑定和分组归属。原文件及 cli-auto 注册的命令仍会保留。".into());
+            } else {
+                plan.notices.push(format!("将清理导入记录、模板绑定和分组归属，并移除 {} 个面板内别名。保留原路径中的文件。", aliases.len()));
+            }
         }
         Change::RemoveOrphanedBinding { config_id, template_id } => {
             let orphan = orphaned.iter()
@@ -386,6 +400,9 @@ pub fn prepare(
         Change::RestoreBackup { id } => {
             let backup = backup.filter(|backup| backup.id == id).ok_or("恢复计划缺少已校验的备份。")?;
             restore(&mut plan, backup)?;
+            if paths.shell_profile == ShellProfile::Zsh && plan.files.iter().any(|file| file.path == paths.profile) {
+                plan.notices.push("恢复将修改 .zshrc，旧版面板函数可能再次优先于 cli-auto，请核对差异。".into());
+            }
         }
         Change::ReorderTemplates { .. } | Change::ReorderConfigs { .. }
         | Change::ReorderConfigGroups { .. }

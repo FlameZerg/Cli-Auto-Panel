@@ -54,6 +54,8 @@ export interface ConfigEntry {
   path: string;
   kind: Kind;
   aliases: string[];
+  // macOS 从源文件名得到的命令名，实际注册状态由 cli-auto 确定。
+  cliAutoCommand?: string;
   hash: string | null;
   error: string | null;
 }
@@ -90,6 +92,8 @@ export interface Bootstrap {
   history: { id: string; label: string; createdAt: string; canRestore: boolean; legacy: boolean }[];
   historyError: string | null;
   profilePath: string;
+  profileShell: string;
+  legacyZshAliasCount: number;
   // 实际受管目录由后端解析，前端不再硬编码盘符或推断用户目录。
   codexRoot: string;
   claudeRoot: string;
@@ -137,7 +141,7 @@ export type Preparation = Preview | { notices: string[] };
 export type Change =
   | { type: "saveTemplate"; id: string | null; name: string; kind: Kind; content: string }
   | { type: "deleteTemplate"; id: string }
-  // 名称后缀与配置草稿一起保存，由后端同步更新文件及全部命令入口。
+  // 名称后缀随草稿保存，macOS 的命令由 cli-auto 刷新。
   | {
       type: "saveConfig"; id: string; name: string; content: string;
       templateId: string | null; mergePriority: MergePriority; expectedHash: string;
@@ -149,6 +153,7 @@ export type Change =
       priorityOverrides: readonly PriorityOverride[];
     }
   | { type: "removeAlias"; name: string }
+  | { type: "migrateZshAliases" }
   | { type: "deleteConfig"; id: string; expectedHash: string }
   | { type: "forgetConfig"; id: string }
   | { type: "removeOrphanedBinding"; configId: string; templateId: string }
