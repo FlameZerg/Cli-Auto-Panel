@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
 import { InlineNotice } from "./components/InlineNotice";
@@ -19,7 +19,7 @@ import { Preferences } from "./components/Preferences";
 import { ZoomControls } from "./components/ZoomControls";
 import { ModuleBoundary } from "./components/ModuleBoundary";
 import { Modal } from "./components/Modal";
-import type { Bootstrap, Change, ConfigDraft, ConfigEntry, Kind, OrphanedBinding, Preview, TemplateDraft } from "./types";
+import type { Bootstrap, Change, ConfigDraft, ConfigEntry, Kind, OrphanedBinding, PreparedChange, Preview, TemplateDraft } from "./types";
 
 type Page = "welcome" | "template" | "config" | "create" | "import" | "history";
 const preferenceWarningId = "preferences-storage";
@@ -48,9 +48,14 @@ export function App() {
   useScrollingScrollbar();
   const { ids: dismissed, storageError: dismissStorageError, dismiss } = useDismissedNotices();
   const prefs = useTheme();
-  const { t, language, autoSortConfigs, setAutoSortConfigs } = prefs;
+  const { t, language, autoSortConfigs, setAutoSortConfigs, applyPreferences } = prefs;
   const [settings, setSettings] = useState(false);
   const [data, setData] = useState<Bootstrap | null>(null);
+  // 导入、撤销或中断恢复后，以后端回执为准一起切换界面与偏好。
+  const acceptSnapshot = useCallback((next: Bootstrap) => {
+    if (next.state.preferences) applyPreferences(next.state.preferences);
+    setData(next);
+  }, [applyPreferences]);
   const [kind, setKind] = useState<Kind>("codex");
   const [page, setPage] = useState<Page>("welcome");
   const [selected, setSelected] = useState<string | null>(null);
@@ -68,7 +73,7 @@ export function App() {
   // 此处仅含警告和错误消息，禁止记录普通状态、进度或成功等不重要的消息。
   const [operationWarnings, setOperationWarnings] = useState<string[]>([]);
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [preparedChange, setPreparedChange] = useState<Change | null>(null);
+  const [preparedChange, setPreparedChange] = useState<PreparedChange | null>(null);
   // 差异编辑同步记入引用，点击保存时始终使用最后一次输入。
   const editedPreviewChange = useRef<Change | null>(null);
   const [search, setSearch] = useState("");
@@ -81,11 +86,11 @@ export function App() {
 
   useEffect(() => {
     let live = true;
-    api.bootstrap().then((result) => { if (live) setData(result); })
+    api.bootstrap().then((result) => { if (live) acceptSnapshot(result); })
       .catch((failure) => { if (live) setError(String(failure)); })
       .finally(() => { if (live) { busyRef.current = false; setBusy(false); } });
     return () => { live = false; };
-  }, []);
+  }, [acceptSnapshot]);
 
   useEffect(() => {
     let live = true;
@@ -235,11 +240,41 @@ export function App() {
     setPreview(null); setPreparedChange(null);
   }
 
+  // 已迁入的偏好继续走现有布局保存入口，连续缩放时一次只提交一份快照。
+  useEffect(() => {
+    const saved = data?.state.preferences;
+    // 读取配置时也占用后端操作锁。读取结束后补存期间发生的缩放等变化。
+    if (!saved || disabled || configReading || preview) return;
+    const current = prefs.snapshot;
+    if (saved.theme !== current.theme || saved.palette !== current.palette || saved.language !== current.language
+      || saved.zoomPercent !== current.zoomPercent || saved.autoSortConfigs !== current.autoSortConfigs) {
+      applyChange({ type: "savePreferences", preferences: current });
+    }
+  }, [data?.state.preferences, prefs.snapshot, disabled, configReading, preview]);
+
+  function transfer(action: "export" | "import", onResult: (path: string | null) => void) {
+    if (!data || disabled) return;
+    void perform(async () => {
+      if (action === "export") {
+        const path = await api.exportAll(data.state, prefs.snapshot);
+        if (path) onResult(path);
+        return;
+      }
+      const result = await api.prepareImportAll(data.state, prefs.snapshot);
+      if (!result) return;
+      if (!("id" in result)) { showUnchanged(result.notices); onResult(null); return; }
+      // 整包始终只读预览，确认时只提交后端捕获的计划编号。
+      editedPreviewChange.current = null;
+      setPreparedChange({ type: "importAll" });
+      setPreview(result);
+    }, action === "export");
+  }
+
   function applyChange(change: Change, previewOnly = false, onReorderFailure?: () => void, onLayoutSaved?: () => void) {
     if (!data || disabled || busyRef.current) { onReorderFailure?.(); return; }
     // 分组与排序共用互斥的静默提交，不清空编辑器草稿或未保存标记。
     // 未获得回执时取消乐观排序并读取真实状态；不能把响应失败等同于确定未提交。
-    if (change.type === "reorderTemplates" || change.type === "reorderConfigs"
+    if (change.type === "savePreferences" || change.type === "reorderTemplates" || change.type === "reorderConfigs"
       || change.type === "reorderConfigGroups"
       || change.type === "saveConfigGroup" || change.type === "deleteConfigGroup" || change.type === "assignConfigGroup") {
       void perform(async () => {
@@ -248,7 +283,7 @@ export function App() {
           const result = await api.updateLayout(data.state.revision, data.state.layoutRevision ?? 0, change);
           // 索引失败显式标记不可用并移除未核验的恢复入口，不把它当作真实空历史。
           setData({ ...data, history: result.history ?? [], historyError: result.historyError, state: { ...data.state,
-            layoutRevision: result.layoutRevision, configOrder: result.configOrder,
+            layoutRevision: result.layoutRevision, preferences: result.preferences ?? undefined, configOrder: result.configOrder,
             templateOrder: result.templateOrder, configGroups: result.configGroups } });
           onLayoutSaved?.();
           if (result.historyError) setError(result.historyError);
@@ -277,7 +312,7 @@ export function App() {
   // 提交或恢复失败后重新读取真实状态；读取失败时停止新修改，避免沿用旧状态。
   async function refreshAfterFailure(failure: unknown): Promise<never> {
     try {
-      setData(await api.bootstrap());
+      acceptSnapshot(await api.bootstrap());
     } catch (refreshError) {
       setData(null);
       throw new Error(t("{error}；刷新恢复状态失败：{refreshError}", { error: String(failure), refreshError: String(refreshError) }));
@@ -285,15 +320,11 @@ export function App() {
     throw failure;
   }
 
-  async function commitPlan(plan: Preview, change: Change) {
+  async function commitPlan(plan: Preview, change: PreparedChange) {
     let result: Bootstrap;
     let warnings: string[] = [];
-    // cli-auto 仅在刷新时发现源文件的增删和改名，修改正文无需重装。
-    const refreshAliases = data?.profileShell === "zsh" && (change.type === "migrateZshAliases"
-      || plan.files.some((file) => file.path !== data.profilePath && (file.action === "新建" || file.action === "真实删除")));
-    const notices = refreshAliases
-      ? [...plan.notices, t("请新开 zsh 终端，在 cli-auto 目录执行 source ./install-macos.zsh 并核对注册结果。")]
-      : plan.notices;
+    // 注册结果由后端在事务提交后返回，预览只显示实际文件变更。
+    const notices = plan.notices;
     try {
       const outcome = await api.commit(plan.id);
       warnings = outcome.warnings;
@@ -310,7 +341,7 @@ export function App() {
       clearPreview();
       return refreshAfterFailure(failure);
     }
-    setData(result); clearPreview();
+    acceptSnapshot(result); clearPreview();
     // 移除失效绑定独立于模板正文，保留正在编辑的草稿。
     if (change.type !== "removeOrphanedBinding") setDirty(false);
     sequence.current += 1;
@@ -348,14 +379,14 @@ export function App() {
     if (!data || !preview || !preparedChange || busyRef.current) return;
     const edited = editedPreviewChange.current;
     // 差异窗口内继续编辑也可能恢复通用值。重建计划时沿用草稿最新规则和原请求哈希。
-    const change = edited?.type === "saveConfig" && configDraft && selected === edited.id
+    const draft = edited?.type === "saveConfig" && configDraft && selected === edited.id
       ? { ...edited, priorityOverrides: configDraft.priorityOverrides }
-      : edited ?? preparedChange;
+      : edited;
     await perform(async () => {
       // 差异编辑沿用原哈希和版本，点保存时重建写入计划并立即提交。
-      const plan = edited ? await api.prepare(data.state.revision, change, data.state.layoutRevision ?? 0) : preview;
+      const plan = draft ? await api.prepare(data.state.revision, draft, data.state.layoutRevision ?? 0) : preview;
       if (!("id" in plan)) { showUnchanged(plan.notices); return; }
-      await commitPlan(plan, change);
+      await commitPlan(plan, draft ?? preparedChange);
     }, true);
   }
 
@@ -378,7 +409,7 @@ export function App() {
     void perform(async () => {
       try {
         const result = await api.recover();
-        setData(result); setDirty(false); setSelected(null); setPage("welcome");
+        acceptSnapshot(result); setDirty(false); setSelected(null); setPage("welcome");
         setConfigDraft(null); setTemplateDraft(null);
       } catch (failure) {
         return refreshAfterFailure(failure);
@@ -402,9 +433,10 @@ export function App() {
 
   function refresh() {
     navigate(() => { void perform(async () => {
-      const result = await api.bootstrap(); setData(result); setPage("welcome");
+      const result = await (data ? api.refresh() : api.bootstrap());
+      acceptSnapshot(result); setPage("welcome");
       setSelected(null); setConfigDraft(null); setTemplateDraft(null);
-    }); });
+    }, data?.profileShell === "zsh"); });
   }
 
   const resetPage = (next: Page) => {
@@ -412,6 +444,15 @@ export function App() {
   };
   function closePreview() {
     if (busyRef.current) return;
+    // 整包导入和恢复都可能包含大量正文，取消后立即释放后端计划。
+    if (preview && (preview.transfer || preparedChange?.type === "restoreBackup")) {
+      void perform(async () => {
+        // 通信错误交给 perform 展示，已取消的计划始终从界面移除。
+        try { await api.discardPreview(preview.id); }
+        finally { clearPreview(); }
+      }, false, false);
+      return;
+    }
     clearPreview();
   }
   // 模板卡片的 click 经 card() 包装：拖拽噪声 click 被吞掉，正常点击进入编辑。
@@ -430,7 +471,7 @@ export function App() {
         <button ref={refreshButton} disabled={isBusy || organizing} onClick={refresh}>{t("刷新清单")}</button></div></header>
       {/* 旧版函数会遮蔽同名启动器，迁移前必须展示 .zshrc 的实际差异。 */}
       {data && data.legacyZshAliasCount > 0 && <InlineNotice
-        messages={[t("检测到 {count} 个旧版 zsh 函数，会绕过 cli-auto 的配置隔离。迁移后需在新终端刷新命令。",
+        messages={[t("检测到 {count} 个旧版 zsh 函数，可能优先于 cli-auto 命令。迁移后请新开终端。",
           { count: data.legacyZshAliasCount })]}
         actions={<button disabled={disabled || dirty} onClick={() => applyChange({ type: "migrateZshAliases" }, true)}>
           {t("预览迁移")}</button>} />}
@@ -487,9 +528,9 @@ export function App() {
               <h2>{t("一份偏好，多份配置")}</h2><p>{t("从左侧选择配置文件，或创建一份通用配置。")}</p>
               <div className="welcome-steps"><div><b>01</b>{t("编辑通用片段")}</div><div><b>02</b>{t("为文件选择模板")}</div><div><b>03</b>{t("保存并同步")}</div></div>
               <p className="muted">{t(data.profileShell === "zsh"
-                ? "新建、改名或删除配置源后，请在 cli-auto 目录执行 source ./install-macos.zsh 刷新命令。"
+                ? "保存后自动同步 cli-auto 命令。修改配置后，下次启动对应别名时生效。"
                 : "新建 / 删除别名只维护 shell profile 中对应的受管入口；已有终端与会话不会被重载或终止。")}</p></div>}
-            {page === "template" && templateDraft && <TemplateEditor draft={templateDraft}
+            {page === "template" && templateDraft && <TemplateEditor draft={templateDraft} macOS={data.profileShell === "zsh"}
               references={data.state.bindings.filter((b) => b.templateId === templateDraft.id).length}
               orphaned={data.orphanedBindings.filter((binding) => binding.templateId === templateDraft.id)}
               disabled={disabled}
@@ -509,7 +550,7 @@ export function App() {
             {page === "create" && <CreateAliasForm key={`create-${kind}`} kind={kind} data={data} disabled={disabled}
               onSubmit={applyChange} onDirty={() => setDirty(true)} onError={(failure) => setError(String(failure))} />}
             {page === "import" && <ImportForm key={`import-${kind}`} kind={kind} data={data} disabled={disabled}
-              onSubmit={applyChange} onDirty={() => setDirty(true)} />}
+              onSubmit={applyChange} onTransfer={transfer} onDirty={() => setDirty(true)} />}
             {page === "history" && <div className="form-section"><h2>{t("备份与恢复")}</h2>
               <p className="file-path" title={data.dataPath}>{data.dataPath}</p>
               <InlineNotice tone="error" messages={[data.historyError]} />
@@ -529,6 +570,7 @@ export function App() {
     {preview && <ModuleBoundary onClose={closePreview}><Suspense fallback={<Modal title={t("查看差异")} onClose={closePreview}>
       <p role="status">{t("编辑器加载中…")}</p></Modal>}><PreviewDialog preview={preview} busy={isBusy} error={error}
       editor={data ? previewEditor(data, preview, preparedChange) : null}
+      restoring={preparedChange?.type === "restoreBackup"}
       migrating={preparedChange?.type === "migrateZshAliases"}
       deleting={preparedChange?.type === "deleteConfig" || preparedChange?.type === "deleteTemplate"
         || preparedChange?.type === "forgetConfig" || preparedChange?.type === "removeOrphanedBinding"}

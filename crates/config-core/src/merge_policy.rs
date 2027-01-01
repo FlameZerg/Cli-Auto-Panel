@@ -77,7 +77,7 @@ pub fn active_rules<T: FieldValue>(
 }
 
 // 排序后只需检查相邻路径。空字符串可以是合法键，空路径则会指向整份文件。
-fn normalize_rules(kind: Kind, rules: &[PriorityOverride]) -> Result<Vec<PriorityOverride>> {
+pub(crate) fn normalize_rules(kind: Kind, rules: &[PriorityOverride]) -> Result<Vec<PriorityOverride>> {
     // 根表深度为零，最末一级表内仍允许包含一个叶子键。
     let limit = match kind { Kind::Codex => 65, Kind::Claude => 127 };
     if rules.iter().any(|rule| rule.path.is_empty() || rule.path.len() > limit) {

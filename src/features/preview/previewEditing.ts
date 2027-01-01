@@ -1,10 +1,10 @@
-import type { Bootstrap, Change, Kind, Preview } from "../../types";
+import type { Bootstrap, Kind, PreparedChange, Preview } from "../../types";
 import { configPath } from "../aliases/configNames";
 
 export interface PreviewEditor { path: string; kind: Kind }
 
 // 只定位本次保存的源正文；同事务生成的 profile、其他绑定文件及删除内容不可直接改写。
-export function previewEditor(data: Bootstrap, preview: Preview, change: Change | null): PreviewEditor | null {
+export function previewEditor(data: Bootstrap, preview: Preview, change: PreparedChange | null): PreviewEditor | null {
   if (change?.type === "saveTemplate") {
     const path = `通用配置库 / ${change.name.trim()}`;
     return preview.files.some((file) => file.path === path && file.action === "元数据")

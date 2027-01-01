@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Codex,
@@ -79,6 +79,29 @@ pub struct ConfigGroup {
     pub config_ids: Vec<String>,
 }
 
+// 使用整数百分比，避免不同 WebView 的浮点舍入影响重复导入比较。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PanelPreferences {
+    pub theme: String,
+    pub palette: String,
+    pub language: String,
+    pub zoom_percent: u16,
+    pub auto_sort_configs: bool,
+}
+
+impl PanelPreferences {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !matches!(self.theme.as_str(), "light" | "dark")
+            || !matches!(self.palette.as_str(), "jade" | "ocean" | "violet" | "rose" | "amber" | "slate" | "coral" | "cyan")
+            || !matches!(self.language.as_str(), "zh" | "en")
+            || !(50..=200).contains(&self.zoom_percent) || self.zoom_percent % 10 != 0 {
+            return Err("面板偏好中的主题、配色、语言或缩放无效。".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelState {
@@ -99,6 +122,9 @@ pub struct PanelState {
     pub config_groups: Vec<ConfigGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_order: Vec<String>,
+    // 旧用户的偏好在 WebView 中，首次导入新偏好后由布局事务接管。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<PanelPreferences>,
 }
 
 fn is_zero(value: &u64) -> bool { *value == 0 }
@@ -108,6 +134,17 @@ fn is_false(value: &bool) -> bool { !*value }
 pub struct ImportedConfig {
     pub path: String,
     pub kind: Kind,
+    // macOS 仅按文件名注册命令，原 Windows 入口只用于往返迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsRegistration>,
+}
+
+// 同一文件可以既有手动登记又有多条命令，二者须独立保留。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsRegistration {
+    pub manual: bool,
+    pub aliases: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -223,6 +260,7 @@ pub enum Change {
     RemoveOrphanedBinding { config_id: String, template_id: String },
     ImportConfig { path: String, kind: Kind },
     RestoreBackup { id: String },
+    SavePreferences { preferences: PanelPreferences },
     // 应用拖拽排序：一份模板显示顺序、一份别名配置显示顺序，均为全量 id 列表。
     ReorderTemplates { kind: Kind, order: Vec<String> },
     ReorderConfigs { order: Vec<String> },
@@ -240,6 +278,14 @@ pub struct ChangeRequest {
     pub expected_revision: u64,
     pub expected_layout_revision: u64,
     pub change: Change,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransferRequest {
+    pub expected_revision: u64,
+    pub expected_layout_revision: u64,
+    pub preferences: PanelPreferences,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -290,6 +336,9 @@ pub struct ApplyPlan {
     // 旧版全量布局撤销不能冒充可与后续布局安全合并的新格式操作。
     #[serde(default, skip_serializing_if = "is_false")]
     pub layout_snapshot: bool,
+    // 首次迁入前的偏好尚未入库，撤销时一并恢复，兼容旧日志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_preferences: Option<PanelPreferences>,
     // 仅记录警告和错误，禁止记录普通状态、进度或成功等不重要的消息。
     pub notices: Vec<String>,
 }
@@ -350,8 +399,25 @@ pub struct Preview {
     pub label: String,
     pub files: Vec<PreviewFile>,
     pub priority_changes: Vec<PriorityChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<ImportSummary>,
     // 预览只传递计划中的警告和错误，不附加普通操作消息。
     pub notices: Vec<String>,
+}
+
+// 预览汇总只传递来源、数量与变更提示，正文仍走原有只读差异。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub source: String,
+    pub created_at: String,
+    pub added: usize,
+    pub updated: usize,
+    pub reused: usize,
+    pub templates: usize,
+    pub groups: usize,
+    pub bindings: usize,
+    pub preferences: PanelPreferences,
 }
 
 #[derive(Serialize)]
@@ -384,6 +450,7 @@ pub struct CommitOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct LayoutOutcome {
     pub layout_revision: u64,
+    pub preferences: Option<PanelPreferences>,
     pub config_order: Vec<String>,
     pub template_order: Vec<String>,
     pub config_groups: Vec<ConfigGroup>,

@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use config_core::{Engine, model::*};
-use std::sync::Mutex;
+use std::{path::PathBuf, sync::Mutex};
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
+
+mod window;
 
 struct Backend(Mutex<Option<Engine>>);
 
@@ -22,6 +25,12 @@ where T: Send + 'static, F: FnOnce(&mut Engine) -> std::result::Result<T, String
 #[tauri::command]
 async fn bootstrap(app: tauri::AppHandle) -> std::result::Result<Bootstrap, String> {
     access(app, |engine| engine.bootstrap()).await
+}
+
+// 显式刷新可重试 macOS 命令注册，初次打开面板只读取配置。
+#[tauri::command]
+async fn refresh_inventory(app: tauri::AppHandle) -> std::result::Result<Bootstrap, String> {
+    access(app, |engine| engine.refresh()).await
 }
 
 #[tauri::command]
@@ -45,6 +54,44 @@ async fn prepare_change(app: tauri::AppHandle, request: ChangeRequest) -> std::r
     access(app, move |engine| engine.prepare(request)).await
 }
 
+// 在获取引擎锁之前弹出系统对话框。前端只能发起选择，不能指定任意读写路径。
+async fn choose_bundle(app: tauri::AppHandle, save: bool) -> Result<Option<PathBuf>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let window = app.get_webview_window("main").ok_or("无法定位面板窗口。")?;
+        let dialog = app.dialog().file().set_parent(&window).add_filter("CLI Auto Panel", &["capbackup"]);
+        let selected = if save {
+            dialog.set_file_name("CLI-Auto-Panel.capbackup").blocking_save_file()
+        } else { dialog.blocking_pick_file() };
+        let Some(file) = selected else { return Ok(None) };
+        // 系统对话框负责扩展名与覆盖确认，后端只使用用户实际选中的路径。
+        let path = file.into_path().map_err(|e| format!("无法解析迁移包路径：{e}"))?;
+        Ok(Some(path))
+    }).await.map_err(|e| format!("选择迁移文件失败：{e}"))?
+}
+
+#[tauri::command]
+async fn export_all(app: tauri::AppHandle, request: TransferRequest) -> Result<Option<String>> {
+    let Some(path) = choose_bundle(app.clone(), true).await? else { return Ok(None) };
+    access(app, move |engine| {
+        engine.export_bundle(&path, request)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }).await
+}
+
+#[tauri::command]
+async fn prepare_import_all(app: tauri::AppHandle, request: TransferRequest) -> Result<Option<Preparation>> {
+    let Some(path) = choose_bundle(app.clone(), false).await? else { return Ok(None) };
+    access(app, move |engine| engine.prepare_import(&path, request).map(Some)).await
+}
+
+#[tauri::command]
+async fn discard_preview(app: tauri::AppHandle, id: String) -> Result<()> {
+    access(app, move |engine| {
+        engine.discard_preview(&id);
+        Ok(())
+    }).await
+}
+
 #[tauri::command]
 async fn update_layout(app: tauri::AppHandle, request: ChangeRequest) -> std::result::Result<LayoutOutcome, String> {
     access(app, move |engine| engine.update_layout(request)).await
@@ -64,17 +111,28 @@ fn main() {
     let application = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
+                // 已最小化的窗口仍标记为可见，先还原才能按原尺寸唤回并聚焦。
+                if let Err(error) = window.unminimize() { eprintln!("无法还原已有面板窗口：{error}"); }
                 if let Err(error) = window.show() { eprintln!("无法显示已有面板窗口：{error}"); }
                 if let Err(error) = window.set_focus() { eprintln!("无法聚焦已有面板窗口：{error}"); }
             }
         }))
+        // 恢复上次的正常窗口尺寸和最大化状态，启动位置交由系统决定。
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                // 由首次显示入口显式恢复一次，插件继续跟踪尺寸并在退出时保存。
+                .with_state_flags(window::STATE_FLAGS)
+                .skip_initial_state("main")
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.manage(Backend(Mutex::new(None)));
-            Ok(())
+            window::show_initial(app)
         })
         .invoke_handler(tauri::generate_handler![
-            bootstrap, read_config, preview_merge, prepare_change,
-            update_layout, commit_change, recover_pending
+            bootstrap, refresh_inventory, read_config, preview_merge, prepare_change,
+            update_layout, commit_change, recover_pending, export_all, prepare_import_all, discard_preview
         ])
         .build(tauri::generate_context!());
     if let Err(error) = application.and_then(|app| {

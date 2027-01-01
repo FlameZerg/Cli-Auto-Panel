@@ -1,26 +1,26 @@
 use crate::{
     alias_service, config_groups, discovery, files,
-    model::{ApplyPlan, AstResult, ConfigEntry, ConfigIdentityChange, FileChange, ImportedConfig, Inventory, Paths, Result},
+    model::{ApplyPlan, AstResult, ConfigEntry, ConfigIdentityChange, FileChange, ImportedConfig, Inventory, Kind, Paths, Result},
     profile_editor,
 };
 use std::path::Path;
 
 pub(crate) fn relocate(
     paths: &Paths, plan: &mut ApplyPlan, ast: &AstResult, profile: &str, inventory: &Inventory,
-    entry: &ConfigEntry, requested_name: Option<&str>,
+    entry: &ConfigEntry, original_name: &str, name: &str,
 ) -> Result<()> {
-    let Some(name) = requested_name else { return Ok(()); };
     let source = discovery::managed_path(paths, Path::new(&entry.path), entry.kind)?;
-    let original_filename = source.file_name().and_then(|name| name.to_str()).ok_or("配置文件名无效。")?;
-    if discovery::suffix(entry.kind, original_filename) == Some(name) { return Ok(()); }
     alias_service::validate_source_name(paths, ast, entry.kind, name)?;
     let filename = discovery::filename(entry.kind, name);
-    let target = discovery::managed_path(paths, &source.with_file_name(&filename), entry.kind)?;
+    // 与新建入口一致，给启动器写入配置根目录下的常规路径，文件事务使用规范化路径。
+    let root = match entry.kind { Kind::Codex => &paths.codex_root, Kind::Claude => &paths.claude_root };
+    let logical_path = root.join(&filename);
+    let target = discovery::managed_path(paths, &logical_path, entry.kind)?;
     alias_service::ensure_unmanaged_paths_clear(ast, entry)?;
     let aliases = alias_service::references(ast, entry);
     profile_editor::editable(ast, profile, paths.shell_profile)?;
-    let target_text = target.to_string_lossy();
-    let updated = profile_editor::relocate(profile, ast, &aliases, name, &target_text, paths.shell_profile)?;
+    let target_text = logical_path.to_str().ok_or("命令路径不是有效的 Unicode 文本。")?;
+    let updated = profile_editor::relocate(profile, ast, &aliases, original_name, name, target_text, paths.shell_profile)?;
     if updated != profile { alias_service::plan_profile(paths, plan, &updated)?; }
     let (created, removed) = move_document(paths, plan, inventory, entry, &source, &target)?;
     let id = discovery::key(&target);
@@ -33,11 +33,6 @@ pub(crate) fn relocate(
     remaining.sort_by_key(|change| change.path == paths.profile);
     plan.files = std::iter::once(created).chain(remaining).chain(std::iter::once(removed)).collect();
     plan.label = format!("重命名配置为「{filename}」并保存");
-    // 外部引用不会自动迁移，仅记录需要用户处理的风险警告。
-    plan.notices.push(format!(
-        "配置重命名后，未经 profile 声明的外部引用需手动更新：{} → {}。",
-        entry.path, target.display(),
-    ));
     Ok(())
 }
 
@@ -67,8 +62,26 @@ fn move_document(
     }).collect();
     for import in &mut plan.after_state.imports {
         if discovery::managed_path(paths, Path::new(&import.path), import.kind).is_ok_and(|path| path == source) {
-            *import = ImportedConfig { path: target.to_string_lossy().into(), kind: import.kind };
+            *import = renamed_import(import, source, target)?;
         }
     }
     Ok((created, FileChange { after: None, ..saved }))
+}
+
+// 迁入的备用名称随文件保留，只有原文件名派生的命令同步改名。
+fn renamed_import(record: &ImportedConfig, source: &Path, target: &Path) -> Result<ImportedConfig> {
+    let mut next = ImportedConfig { path: target.to_string_lossy().into(), ..record.clone() };
+    let Some(registration) = &mut next.windows else { return Ok(next) };
+    let command = |path: &Path| {
+        let suffix = discovery::suffix(record.kind, path.file_name()?.to_str()?)?;
+        discovery::cli_auto_command(record.kind, suffix)
+    };
+    let (Some(old), Some(new)) = (command(source), command(target)) else { return Ok(next) };
+    let Some(index) = registration.aliases.iter().position(|alias| alias == &old) else { return Ok(next) };
+    let normalized = new.to_lowercase();
+    if registration.aliases.iter().any(|alias| alias != &old && alias.to_lowercase() == normalized) {
+        return Err("重命名会与保留的 Windows 命令重名。".into());
+    }
+    registration.aliases[index] = new;
+    Ok(next)
 }

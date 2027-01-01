@@ -357,7 +357,8 @@ fn unmanaged_settings(text: &str, block: Option<&ManagedBlock>) -> (Vec<String>,
         if let Some((path, dynamic)) = value {
             if dynamic {
                 warnings.push("zsh profile 含动态 --settings 路径，无法安全判断配置引用。".into());
-            } else if std::path::Path::new(path).is_absolute() {
+            // zsh 引用按 macOS 的绝对路径语法判断，避免受迁移检查所在系统的盘符规则影响。
+            } else if path.starts_with('/') {
                 paths.push(path.to_owned());
             } else {
                 warnings.push("zsh profile 含相对 --settings 路径，无法安全判断配置引用。".into());

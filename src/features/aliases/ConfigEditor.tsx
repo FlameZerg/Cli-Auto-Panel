@@ -36,11 +36,16 @@ export function ConfigEditor({ entry, draft, data, disabled, onChange,
     onChange: (rules) => { if (draft) onChange({ ...draft, priorityOverrides: rules }); },
   });
   const filename = draft && fileName(configPath(entry, draft.name));
-  const rename = !!draft && draft.name !== configName(entry);
+  const originalName = configName(entry);
   const mac = data.profileShell === "zsh";
   const needsMigration = mac && entry.aliases.length > 0;
-  const commands = entry.aliases
-    .map((alias) => rename ? `${alias.slice(0, alias.indexOf("-") + 1)}${draft?.name}` : alias);
+  // 与后端改名规则一致，共用同一文件的备用命令只更新路径。
+  const commands = entry.aliases.map((alias) => {
+    if (!draft || draft.name === originalName) return alias;
+    const start = alias.indexOf("-") + 1;
+    if (entry.aliases.length > 1 && alias.slice(start).toLowerCase() !== originalName.toLowerCase()) return alias;
+    return alias.slice(0, start) + draft.name;
+  });
   // macOS 的命令归属由启动器确认，区分文件名预览和已存在的 PowerShell 入口。
   const filenameHint = mac
     ? t("保存文件名：{filename}。命令由 cli-auto 注册和启动。", { filename: filename || "" })

@@ -1,11 +1,40 @@
 use crate::{files, history_store, journal, model::*, state, storage_schema};
 use fs2::FileExt;
 use rusqlite::{params, Connection};
-use std::{fs::{self, File, OpenOptions}, path::Path};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, path::{Path, PathBuf}};
+
+const INSTANCE_BUSY: &str = "另一个面板实例正在管理配置，请使用已有窗口。";
+
+struct InstanceLock(File);
+
+impl InstanceLock {
+    fn acquire(directory: &Path) -> Result<Self> {
+        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(directory.join("instance.lock")).map_err(|e| format!("无法打开面板实例锁：{e}"))?;
+        file.try_lock_exclusive().map_err(|error| {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                INSTANCE_BUSY.to_owned()
+            } else {
+                format!("无法获取面板实例锁：{error}")
+            }
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // macOS 的 flock 可由复制的描述符共享，显式解锁才能在关闭后立即重开。
+        if let Err(error) = FileExt::unlock(&self.0) {
+            eprintln!("释放面板实例锁失败：{error}");
+        }
+    }
+}
 
 pub struct Store {
+    // Rust 按字段声明顺序析构，先关闭数据库，再允许其他实例进入。
     connection: Connection,
-    _lock: File,
+    _lock: InstanceLock,
     legacy: bool,
 }
 
@@ -17,9 +46,7 @@ impl Store {
         if !metadata.is_dir() || files::is_reparse(&metadata) {
             return Err("面板数据目录必须是普通目录，拒绝重解析点。".into());
         }
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(directory.join("instance.lock")).map_err(|e| e.to_string())?;
-        lock.try_lock_exclusive().map_err(|_| "另一个面板实例正在管理配置，请使用已有窗口。")?;
+        let lock = InstanceLock::acquire(directory)?;
         let database = directory.join("panel.sqlite3");
         if let Ok(metadata) = fs::symlink_metadata(&database) {
             if !metadata.is_file() || files::is_reparse(&metadata) {
@@ -104,8 +131,8 @@ impl Store {
         }
     }
 
-    pub fn created_identity(&self, operation: &str, path: &Path) -> Result<String> {
-        history_store::created_identity(&self.connection, operation, path)
+    pub fn created_identities(&self, operation: &str) -> Result<HashMap<PathBuf, String>> {
+        history_store::created_identities(&self.connection, operation)
     }
 
     pub fn current_operation(&self, id: &str) -> Result<bool> {
@@ -185,7 +212,9 @@ fn load_current(connection: &Connection) -> Result<PanelState> {
     if business.revision != revision || layout.revision != layout_revision {
         return Err("数据库版本与正文不一致，禁止写入或自动重置。".into());
     }
-    if business.layout_revision != 0 || !business.config_order.is_empty()
+    // 偏好与其他布局字段共用版本，拒绝错误入库的业务正文。
+    if let Some(preferences) = &layout.preferences { preferences.validate()?; }
+    if business.preferences.is_some() || business.layout_revision != 0 || !business.config_order.is_empty()
         || !business.template_order.is_empty() || !business.config_groups.is_empty() {
         return Err("业务正文混入布局数据，禁止静默覆盖或猜测修复。".into());
     }
@@ -207,4 +236,20 @@ fn write_layout(connection: &Connection, next: &PanelState) -> Result<()> {
     connection.execute("UPDATE panel_layout SET revision=?1,body=?2 WHERE id=1",
         params![layout.revision, body]).map_err(|e| format!("无法保存布局正文：{e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn store_reopens_while_a_duplicate_lock_handle_is_alive() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    // 模拟并行启动子进程时仍持有的描述符，稳定覆盖关闭后立即重开的场景。
+    let duplicate = store._lock.0.try_clone().unwrap();
+    assert_eq!(Store::open(directory.path()).err().as_deref(), Some(INSTANCE_BUSY));
+
+    drop(store);
+    let reopened = Store::open(directory.path()).unwrap();
+    drop(duplicate);
+    assert_eq!(Store::open(directory.path()).err().as_deref(), Some(INSTANCE_BUSY));
+    drop(reopened);
 }

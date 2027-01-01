@@ -1,7 +1,7 @@
 use crate::{config_groups, model::*, state};
 
 pub(crate) fn is_change(change: &Change) -> bool {
-    matches!(change, Change::ReorderTemplates { .. } | Change::ReorderConfigs { .. }
+    matches!(change, Change::SavePreferences { .. } | Change::ReorderTemplates { .. } | Change::ReorderConfigs { .. }
         | Change::ReorderConfigGroups { .. }
         | Change::SaveConfigGroup { .. } | Change::DeleteConfigGroup { .. }
         | Change::AssignConfigGroup { .. })
@@ -21,6 +21,11 @@ pub(crate) fn prepare(
 ) -> Result<PanelState> {
     // 布局入口只允许白名单操作，无法借此改写模板正文、绑定或真实文件。
     let next = match change {
+        // 导入后调整偏好也要参与布局计版，避免恢复覆盖用户后续选择。
+        Change::SavePreferences { preferences } => {
+            preferences.validate()?;
+            PanelState { preferences: Some(preferences), ..current.clone() }
+        }
         Change::ReorderTemplates { kind, order } => {
             validate_order(&order, current.templates.iter()
                 .filter(|template| template.kind == kind).map(|template| template.id.clone()).collect())?;

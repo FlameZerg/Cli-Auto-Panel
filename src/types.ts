@@ -1,3 +1,6 @@
+import type { Language } from "./locales";
+import type { Palette, ThemeChoice } from "./theme";
+
 export type Kind = "codex" | "claude";
 export type MergePriority = "current" | "template";
 
@@ -74,10 +77,32 @@ export interface ConfigGroup {
   configIds: string[];
 }
 
+// 迁移只接收五项面板偏好，关闭过的诊断等机器相关缓存留在本机。
+export interface PanelPreferences {
+  theme: ThemeChoice;
+  palette: Palette;
+  language: Language;
+  zoomPercent: number;
+  autoSortConfigs: boolean;
+}
+
+export interface ImportSummary {
+  source: "Windows" | "macOS";
+  createdAt: string;
+  added: number;
+  updated: number;
+  reused: number;
+  templates: number;
+  bindings: number;
+  groups: number;
+  preferences: PanelPreferences;
+}
+
 export interface Bootstrap {
   state: {
     revision: number;
     layoutRevision?: number;
+    preferences?: PanelPreferences;
     templates: Template[];
     bindings: Binding[];
     imports: { path: string; kind: Kind }[];
@@ -111,6 +136,7 @@ export interface CommitOutcome {
 
 export interface LayoutOutcome {
   layoutRevision: number;
+  preferences: PanelPreferences | null;
   configOrder: string[];
   templateOrder: string[];
   configGroups: ConfigGroup[];
@@ -128,6 +154,7 @@ export interface Document {
 export interface Preview {
   id: string;
   label: string;
+  transfer?: ImportSummary;
   files: { path: string; action: string; before: string; after: string }[];
   priorityChanges: {
     file: string; path: string[]; before: MergePriority | null; after: MergePriority | null;
@@ -158,10 +185,14 @@ export type Change =
   | { type: "forgetConfig"; id: string }
   | { type: "removeOrphanedBinding"; configId: string; templateId: string }
   | { type: "importConfig"; path: string; kind: Kind }
+  | { type: "savePreferences"; preferences: PanelPreferences }
   | { type: "restoreBackup"; id: string }
   | { type: "reorderTemplates"; kind: Kind; order: string[] }
   | { type: "reorderConfigs"; order: string[] }
   | ConfigGroupChange;
+
+// 整包由独立的 prepare_import_all 命令生成计划，预览标记不能作为普通变更提交。
+export type PreparedChange = Change | { type: "importAll" };
 
 export type ConfigGroupChange =
   // 分组顺序复用既有数组，只提交当前产品的完整分组排列。

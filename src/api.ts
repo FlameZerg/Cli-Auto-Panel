@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Bootstrap, Change, CommitOutcome, Document, Kind, LayoutOutcome, MergePreview, MergePriority, Preparation, PriorityOverride } from "./types";
+import type { Bootstrap, Change, CommitOutcome, Document, Kind, LayoutOutcome, MergePreview, MergePriority, PanelPreferences, Preparation, PriorityOverride } from "./types";
 
 let pendingBootstrap: Promise<Bootstrap> | null = null;
 function bootstrap(): Promise<Bootstrap> {
@@ -19,9 +19,21 @@ async function write<T>(command: string, args?: Record<string, unknown>): Promis
   finally { pendingBootstrap = null; }
 }
 
+// 文件路径由桌面端对话框提供，整包数据始终在后端读取和校验。
+function transferRequest(state: Bootstrap["state"], preferences: PanelPreferences) {
+  return { request: { expectedRevision: state.revision, expectedLayoutRevision: state.layoutRevision ?? 0, preferences } };
+}
+
 // 集中定义前后端共用的配置操作协议。
 export const api = {
   bootstrap,
+  // 手动刷新可能更新 cli-auto 命令，需与只读扫描分开。
+  refresh: () => write<Bootstrap>("refresh_inventory"),
+  exportAll: (state: Bootstrap["state"], preferences: PanelPreferences) =>
+    invoke<string | null>("export_all", transferRequest(state, preferences)),
+  prepareImportAll: (state: Bootstrap["state"], preferences: PanelPreferences) =>
+    invoke<Preparation | null>("prepare_import_all", transferRequest(state, preferences)),
+  discardPreview: (id: string) => invoke<void>("discard_preview", { id }),
   readConfig: (id: string) => invoke<Document>("read_config", { id }),
   // 草稿级预览显式传递优先级，和保存采用同一规则，只读运算、不落盘。
   previewMerge: (kind: Kind, content: string, template: string | null, mergePriority: MergePriority,

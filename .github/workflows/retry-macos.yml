@@ -1,26 +1,21 @@
-name: 构建macos安装包
+name: 构建 macOS 通用版 DMG
 
 on:
   push:
   workflow_dispatch:
-    inputs:
-      use_intel:
-        description: 使用备用 Intel 构建机（不再自动重试）
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: macos-app-${{ github.ref }}
-  # 新推送可以替换旧构建，备用任务只排队，避免抢占新提交。
-  cancel-in-progress: ${{ !inputs.use_intel }}
+  cancel-in-progress: true
 
 jobs:
   build:
     name: 构建通用版 DMG
-    runs-on: ${{ inputs.use_intel && 'macos-15-intel' || 'macos-15' }}
+    # 在同一台构建机交叉编译两种架构，交付一个通用版 DMG。
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -115,40 +110,3 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
-
-  retry:
-    name: 分配失败时改用备用构建机
-    needs: build
-    # 仅首次分配失败允许切换机器，用户取消或备用构建结束后停止。
-    if: >-
-      !cancelled() && needs.build.result != 'success' &&
-      github.run_attempt == '1' && !inputs.use_intel
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-      checks: read
-    steps:
-      - name: 核对机器分配失败注解并派发一次备用构建
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          # 只有未取得机器、未执行步骤的任务才可能是分配超时。
-          check_url=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs" --jq '
-            .jobs[] | select(.name == "构建通用版 DMG" and .conclusion == "cancelled"
-              and .runner_id == 0 and .steps == []) | .check_run_url')
-          [[ -n "$check_url" ]] || exit 0
-          unassigned=$(gh api "$repo/check-runs/${check_url##*/}/annotations" --jq '
-            any(.[]; .annotation_level == "failure" and
-              (.message | startswith("The job was not acquired by Runner of type hosted")))')
-          [[ "$unassigned" == true ]] || exit 0
-
-          # 当前运行尚未结束，使用同一工作流的手动入口派发备用任务。
-          workflow="$repo/actions/workflows/retry-macos.yml"
-          latest_id=$(gh api --method GET "$workflow/runs" -f branch="$GITHUB_REF_NAME" \
-            -F per_page=1 --jq '.workflow_runs[0].id')
-          [[ "$latest_id" == "$GITHUB_RUN_ID" ]] || exit 0
-          gh api --method POST "$workflow/dispatches" -f ref="$GITHUB_REF_NAME" -f 'inputs[use_intel]=true'

@@ -1,16 +1,21 @@
 use crate::model::{ConfigGroup, Inventory, Kind, PanelState, Result};
 
-// 后端统一校验名称，避免直接调用接口绕过界面的长度及重名限制。
-pub fn save(
-    state: &PanelState, id: Option<&str>, name: &str, kind: Kind,
-) -> Result<Vec<ConfigGroup>> {
-    let name = name.trim();
+// 新建和迁入分组共用名称限制。
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
         return Err("分组名称必须为 1～120 个字符，且不能包含控制字符。".into());
     }
     if name == "未分组" {
         return Err("“未分组”是系统保留名称，请使用其他分组名称。".into());
     }
+    Ok(())
+}
+
+pub fn save(
+    state: &PanelState, id: Option<&str>, name: &str, kind: Kind,
+) -> Result<Vec<ConfigGroup>> {
+    let name = name.trim();
+    validate_name(name)?;
     let previous = id.map(|id| {
         state.config_groups.iter().find(|group| group.id == id).ok_or("分组不存在，请刷新清单。")
     }).transpose()?;

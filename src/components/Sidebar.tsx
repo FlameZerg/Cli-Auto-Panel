@@ -52,8 +52,8 @@ export function Sidebar({ data, selectedTemplate, disabled, busy, page, drag,
     <footer className="sidebar-footer">
       {/* 五个入口使用同一列表节奏，不再保留旧分组和分隔线留下的额外间距。 */}
       <button className={`nav-item ${page === "import" ? "active" : ""}`} disabled={disabled}
-        aria-label={t("导入已有配置")} title={t("导入已有配置")} onClick={() => onPage("import")}>
-        <Icon name="import" /><span>{t("导入已有配置")}</span>
+        aria-label={t("导入与导出")} title={t("导入与导出")} onClick={() => onPage("import")}>
+        <Icon name="import" /><span>{t("导入与导出")}</span>
       </button>
       <button className={`nav-item ${page === "history" ? "active" : ""}`} disabled={busy}
         aria-label={t("备份与恢复")} title={t("备份与恢复")} onClick={() => onPage("history")}>

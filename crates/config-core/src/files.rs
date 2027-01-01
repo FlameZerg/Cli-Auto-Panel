@@ -3,11 +3,36 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+// 仅重试 Windows 的共享冲突、字节锁和文件映射占用。权限、文件碰撞和内容变化直接返回。
+fn file_io<T>(path: &Path, action: &str, mut attempt: impl FnMut() -> io::Result<T>) -> Result<T> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE};
+        let mut delays_ms = [25, 50, 100, 200, 400, 400, 400, 400].into_iter();
+        loop {
+            let error = match attempt() {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let code = error.raw_os_error().map(|code| code as u32);
+            if !matches!(code, Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)) {
+                return Err(format!("无法{action} {}：{error}", path.display()));
+            }
+            let Some(delay) = delays_ms.next() else {
+                return Err(format!("文件仍被其他进程占用，无法{action} {}。请在占用解除后重试。{error}", path.display()));
+            };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+    #[cfg(not(windows))]
+    attempt().map_err(|error| format!("无法{action} {}：{error}", path.display()))
+}
 
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -65,23 +90,33 @@ pub fn identity(file: &File, path: &Path) -> Result<String> {
 }
 
 pub fn read(path: &Path) -> Result<Option<(Vec<u8>, String)>> {
+    read_limited(path, MAX_BYTES)
+}
+
+// 迁移包包含多份配置，独立限制总大小，仍执行相同的链接和文件身份检查。
+pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Option<(Vec<u8>, String)>> {
+    file_io(path, "读取", || read_once(path, limit))
+}
+
+// 每次重试都重新打开并从头读取，避免拼接锁定前后的两份内容。
+fn read_once(path: &Path, limit: u64) -> io::Result<Option<(Vec<u8>, String)>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("无法检查文件 {}：{e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     if !metadata.is_file() || is_reparse(&metadata) {
-        return Err(format!("目标不是普通文件，拒绝读取或覆盖：{}", path.display()));
+        return Err(io::Error::other("目标不是普通文件，拒绝读取或覆盖。"));
     }
-    if metadata.len() > MAX_BYTES {
-        return Err(format!("文件超过 4 MiB 支持上限：{}", path.display()));
+    if metadata.len() > limit {
+        return Err(io::Error::other(format!("文件超过 {} MiB 支持上限。", limit / 1024 / 1024)));
     }
-    let mut file = File::open(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
-    let file_identity = identity(&file, path)?;
+    let mut file = File::open(path)?;
+    let file_identity = identity(&file, path).map_err(io::Error::other)?;
     let mut bytes = Vec::new();
-    (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("读取过程中配置文件超过大小限制。".into());
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("读取过程中文件超过大小限制。"));
     }
     Ok(Some((bytes, file_identity)))
 }
@@ -182,26 +217,26 @@ pub fn capture(path: &Path, after: Option<Vec<u8>>) -> Result<FileChange> {
 }
 
 pub fn verify(change: &FileChange) -> Result<()> {
-    let current = read(&change.path)?;
+    file_io(&change.path, "核对文件", || verify_once(change))
+}
+
+// 校验和写入属于同一次尝试，等待锁释放后即使内容相同也不能覆盖换过身份的文件。
+fn verify_once(change: &FileChange) -> io::Result<()> {
+    let current = read_once(&change.path, MAX_BYTES)?;
     if current.as_ref().map(|(b, _)| pack(b)) != change.before
-        || current.as_ref().map(|(_, identity)| identity.clone()) != change.before_identity
+        || current.as_ref().map(|(_, identity)| identity) != change.before_identity.as_ref()
     {
-        return Err(format!("文件在生成操作计划后被外部修改或替换，请刷新清单后重试：{}", change.path.display()));
+        return Err(io::Error::other("文件在生成操作计划后被外部修改或替换，请刷新清单后重试。"));
     }
     Ok(())
 }
 
 // 原子替换仅覆盖单个文件；跨文件一致性由恢复日志负责，不冒充数据库事务。
-pub fn replace(path: &Path, bytes: Option<&[u8]>, expected: Option<&str>) -> Result<()> {
-    replace_tracked(path, bytes, expected, |_| Ok(()))
-}
-
-pub fn replace_tracked(
-    path: &Path, bytes: Option<&[u8]>, expected: Option<&str>,
-    on_created: impl FnOnce(&File) -> Result<()>,
-) -> Result<()> {
+pub fn replace_tracked(change: &FileChange, on_created: impl FnOnce(&File) -> Result<()>) -> Result<()> {
+    let path = &change.path;
     ensure_parent(path)?;
-    if let Some(bytes) = bytes {
+    if let Some(encoded) = &change.after {
+        let bytes = unpack(encoded)?;
         if bytes.len() as u64 > MAX_BYTES { return Err("目标内容超过单文件大小限制。".into()); }
         let parent = path.parent().ok_or("缺少目标目录。")?;
         let stage: PathBuf = parent.join(format!(".cli-panel-{}.tmp", uuid::Uuid::new_v4()));
@@ -212,9 +247,9 @@ pub fn replace_tracked(
                 .map_err(|e| format!("无法创建临时文件：{e}"))?;
             owned_identity = Some(identity(&file, &stage)?);
             on_created(&file)?;
-            file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
             drop(file);
-            publish(&stage, path, expected)
+            publish(&stage, change)
         })();
         if result.is_err() {
             if let Some(owned) = owned_identity {
@@ -230,35 +265,38 @@ pub fn replace_tracked(
         }
         result
     } else {
-        if read(path)?.as_ref().map(|(b, _)| pack(b)).as_deref() != expected {
-            return Err("删除前文件内容已变化，停止删除。".into());
-        }
-        fs::remove_file(path).map_err(|e| format!("无法真实删除 {}：{e}", path.display()))
+        file_io(path, "删除", || {
+            verify_once(change)?;
+            fs::remove_file(path)
+        })
     }
 }
 
-fn publish(stage: &Path, target: &Path, expected: Option<&str>) -> Result<()> {
-    if read(target)?.as_ref().map(|(b, _)| pack(b)).as_deref() != expected {
-        return Err("发布前文件被外部修改，已停止覆盖。".into());
+fn publish(stage: &Path, change: &FileChange) -> Result<()> {
+    let target = &change.path;
+    if change.before.is_none() {
+        verify(change)?;
+        return rename_new(stage, target);
     }
-    if expected.is_none() { return rename_new(stage, target); }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
         let src: Vec<u16> = stage.as_os_str().encode_wide().chain(Some(0)).collect();
         let dst: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            ReplaceFileW(dst.as_ptr(), src.as_ptr(), std::ptr::null(), 0,
-                std::ptr::null(), std::ptr::null())
-        };
-        if result == 0 {
-            return Err(format!("文件原子发布失败：{}；{}", target.display(), std::io::Error::last_os_error()));
-        }
-        Ok(())
+        file_io(target, "原子替换", || {
+            verify_once(change)?;
+            let result = unsafe {
+                ReplaceFileW(dst.as_ptr(), src.as_ptr(), std::ptr::null(), 0,
+                    std::ptr::null(), std::ptr::null())
+            };
+            if result == 0 { return Err(io::Error::last_os_error()); }
+            Ok(())
+        })
     }
     #[cfg(not(windows))]
     {
+        verify(change)?;
         fs::rename(stage, target).map_err(|e| e.to_string())
     }
 }
@@ -270,14 +308,34 @@ pub fn rename_new(source: &Path, target: &Path) -> Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
         let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(format!("无覆盖发布失败：{}", std::io::Error::last_os_error()));
-        }
-        Ok(())
+        // 每次发布都要求目标不存在，重试期间若已有同名文件则由系统拒绝覆盖。
+        file_io(target, "无覆盖发布", || {
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
     #[cfg(not(windows))]
     {
         if target.exists() { return Err("发布目标已存在，拒绝覆盖。".into()); }
         fs::rename(source, target).map_err(|e| e.to_string())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn publishing_rechecks_identity_even_when_the_replacement_has_identical_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profile.ps1");
+    fs::write(&path, "原始内容").unwrap();
+    let change = capture(&path, Some("更新内容".as_bytes().to_vec())).unwrap();
+    // 在准备临时文件后替换目标，保留原文件以免系统复用其文件编号。
+    let result = replace_tracked(&change, |_| {
+        fs::rename(&path, directory.path().join("original.ps1")).unwrap();
+        fs::write(&path, "原始内容").unwrap();
+        Ok(())
+    });
+    assert!(result.unwrap_err().contains("外部修改或替换"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "原始内容");
 }

@@ -1,6 +1,6 @@
 use crate::{files, journal, model::{ApplyPlan, CreatedFile, HistoryEntry, PanelState, Result}};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use std::path::Path;
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 pub(crate) const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_HISTORY_BYTES: i64 = 256 * 1024 * 1024;
@@ -64,16 +64,19 @@ pub(crate) fn insert(
     Ok(())
 }
 
-pub(crate) fn created_identity(connection: &Connection, operation: &str, path: &Path) -> Result<String> {
+// 整包撤销只读取和解析一次新建文件凭据，按原始路径核对每一份文件。
+pub(crate) fn created_identities(connection: &Connection, operation: &str) -> Result<HashMap<PathBuf, String>> {
     let body: String = connection.query_row(
         "SELECT created_files FROM operation_history WHERE id=?1", [operation], |row| row.get(0),
     ).map_err(|e| format!("无法读取新文件归属凭据：{e}"))?;
     let created: Vec<CreatedFile> = serde_json::from_str(&body).map_err(|_| "新文件归属凭据损坏。")?;
-    let matches: Vec<_> = created.iter().filter(|entry| entry.path == path).collect();
-    if matches.len() != 1 || matches[0].identity.is_empty() {
-        return Err("新文件归属凭据缺失或重复，禁止自动删除。".into());
+    let mut identities = HashMap::with_capacity(created.len());
+    for entry in created {
+        if entry.identity.is_empty() || identities.insert(entry.path, entry.identity).is_some() {
+            return Err("新文件归属凭据缺失或重复，禁止自动删除。".into());
+        }
     }
-    Ok(matches[0].identity.clone())
+    Ok(identities)
 }
 
 pub(crate) fn config_paths(connection: &Connection) -> Result<Vec<String>> {

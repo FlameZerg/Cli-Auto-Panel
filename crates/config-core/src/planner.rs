@@ -108,7 +108,7 @@ fn replace_binding(
 fn save_config(
     paths: &Paths, plan: &mut ApplyPlan, entry: &ConfigEntry,
     content: &str, template_id: Option<&str>, merge_priority: MergePriority,
-    priority_overrides: Option<&[PriorityOverride]>, expected_hash: &str,
+    priority_overrides: Option<&[PriorityOverride]>, expected_hash: &str, renaming: bool,
 ) -> Result<()> {
     if let Some(error) = &entry.error { return Err(error.clone()); }
     let path = discovery::managed_path(paths, Path::new(&entry.path), entry.kind)?;
@@ -120,12 +120,21 @@ fn save_config(
     let old = plan.after_state.bindings.iter().find(|b| b.config_id == entry.id);
     let selected = template_id.map(|id| template(&plan.after_state, id, entry.kind).cloned()).transpose()?;
     let rules = draft_rules(old, template_id, priority_overrides);
+    let original = Text::decode(&raw, false)?;
+    let same_text = |value: &str| value == original.value
+        || value.replace("\r\n", "\n") == original.value.replace("\r\n", "\n");
+    // 仅改名时按原字节迁移，避免重做模板合并或让正在使用的默认 config.toml 阻塞改名。
+    if renaming && old.map(|binding| binding.template_id.as_str()) == template_id
+        && old.is_none_or(|binding| binding.merge_priority == merge_priority && binding.priority_overrides == rules)
+        && same_text(content) {
+        plan.files.push(FileChange { after: change.before.clone(), ..change });
+        return Ok(());
+    }
     let (output, overrides, rules) = merge_config(entry.kind, content, old,
         selected.as_ref().map(|t| t.content.as_str()), merge_priority, rules, None)
         .map_err(|error| format!("{}：{error}", entry.path))?;
-    let original = Text::decode(&raw, false)?;
     // 编辑器会规范化换行；未修改正文时复用完整字节，解绑只改变面板绑定状态。
-    let unchanged = output.replace("\r\n", "\n") == original.value.replace("\r\n", "\n");
+    let unchanged = same_text(&output);
     if !unchanged || selected.is_some() { check_output(paths, plan, entry.kind, &output)?; }
     let bytes = if unchanged { raw } else { original.encode(&output) };
     change.after = Some(files::pack(&bytes));
@@ -136,17 +145,22 @@ fn save_config(
     Ok(())
 }
 
+pub(crate) fn validate_template(name: &str, kind: Kind, content: &str) -> Result<()> {
+    // 导入与编辑器使用同一套名称、大小和正文格式校验。
+    if name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("通用配置名称必须为非空且不含控制字符的短名称。".into());
+    }
+    if content.len() > MAX_CONFIG_BYTES { return Err("单份通用配置不能超过 4 MiB。".into()); }
+    if !content.trim().is_empty() { validate(kind, content)?; }
+    Ok(())
+}
+
 fn save_template(
     paths: &Paths, inventory: &Inventory, orphaned: &[OrphanedBinding], plan: &mut ApplyPlan,
     id: Option<String>, name: String, kind: Kind, content: String,
 ) -> Result<()> {
-    // 名称长度按字符而非 UTF-8 字节计数，中文名称与前端限制保持一致。
-    if name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
-        return Err("通用配置名称必须为非空且不含控制字符的短名称。".into());
-    }
     let content = content.replace("\r\n", "\n");
-    if content.len() > MAX_CONFIG_BYTES { return Err("单份通用配置不能超过 4 MiB。".into()); }
-    if !content.trim().is_empty() { validate(kind, &content)?; }
+    validate_template(&name, kind, &content)?;
     let old = id.as_deref().map(|id| template(&plan.before_state, id, kind).cloned()).transpose()?;
     let template_id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if plan.before_state.templates.iter().any(|t| t.kind == kind && t.id != template_id && t.name == name.trim()) {
@@ -246,7 +260,7 @@ fn create_alias(
 fn restore(plan: &mut ApplyPlan, backup: &ApplyPlan) -> Result<()> {
     if backup.layout_snapshot && (plan.before_state.layout_revision != backup.after_state.layout_revision
         || !state::same_layout(&plan.before_state, &backup.after_state)?) {
-        return Err("此操作含旧版全量布局快照，布局已有后续修改，禁止整份覆盖。".into());
+        return Err("此操作含全量布局快照，布局已有后续修改，禁止整份覆盖。".into());
     }
     let matches = if backup.format_version == 1 {
         serde_json::to_value(state::legacy(&plan.before_state)).map_err(|e| e.to_string())?
@@ -270,6 +284,10 @@ fn restore(plan: &mut ApplyPlan, backup: &ApplyPlan) -> Result<()> {
     plan.guards = backup.guards.clone();
     let layout = if backup.format_version == 1 || backup.layout_snapshot {
         let mut layout = state::layout(&backup.before_state);
+        // 导入前仅在前端保存的偏好随本机历史恢复。
+        if let Some(initial) = &backup.initial_preferences {
+            layout.preferences = Some(initial.clone());
+        }
         if backup.format_version == 1 {
             layout.template_order = backup.before_state.templates.iter().map(|template| template.id.clone()).collect();
         }
@@ -285,25 +303,16 @@ fn restore(plan: &mut ApplyPlan, backup: &ApplyPlan) -> Result<()> {
     // 恢复只记录回滚风险与旧版布局限制，不记录普通操作说明。
     plan.notices.push("恢复会撤销对应操作对配置文件、profile 和绑定状态的修改。".into());
     if plan.layout_snapshot {
-        plan.notices.push("旧版全量布局按原恢复规则处理；此操作只有在布局未再修改时才能再次撤销。".into());
+        plan.notices.push("恢复将包含分组、排序和已保存的偏好。布局再次修改后，此操作将无法撤销。".into());
     }
     Ok(())
 }
 
-pub fn prepare(
-    paths: &Paths, state: PanelState, inventory: &Inventory, ast: &AstResult,
-    profile_hash: &str, request: ChangeRequest, backup: Option<&ApplyPlan>, orphaned: &[OrphanedBinding],
-) -> Result<ApplyPlan> {
-    if request.expected_revision != state.revision { return Err("界面状态已过期，请先刷新。".into()); }
-    if request.expected_layout_revision != state.layout_revision {
-        return Err("界面布局已过期，请先刷新。".into());
-    }
-    // 模板同步和绑定清理使用当前清单；删除模板及恢复走独立入口。
-    let metadata_only = matches!(&request.change,
-        Change::DeleteTemplate { .. } | Change::RestoreBackup { .. });
-    let (profile, guards) = if metadata_only {
-        (String::new(), Vec::new())
-    } else {
+// 导入和普通更改共用同一个版本、profile 快照与操作编号生成入口。
+pub(crate) fn start_plan(
+    paths: &Paths, state: PanelState, profile_hash: Option<&str>,
+) -> Result<(ApplyPlan, String)> {
+    let (profile, guards) = if let Some(profile_hash) = profile_hash {
         let (profile, bytes, identity) = crate::profile_editor::read(&paths.profile, paths.shell_profile)?;
         if files::hash(&bytes) != profile_hash {
             return Err("准备过程中 profile 已变化，请刷新清单后重试。".into());
@@ -314,8 +323,8 @@ pub fn prepare(
             before_identity: Some(before_identity),
         }]).unwrap_or_default();
         (profile.value, changes)
-    };
-    let mut plan = ApplyPlan {
+    } else { (String::new(), Vec::new()) };
+    let plan = ApplyPlan {
         format_version: 2,
         id: uuid::Uuid::new_v4().to_string(), label: String::new(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -325,16 +334,37 @@ pub fn prepare(
         guards: Vec::new(),
         identity_changes: Vec::new(),
         layout_snapshot: false,
+        initial_preferences: None,
         notices: Vec::new(),
     };
+    Ok((plan, profile))
+}
+
+pub fn prepare(
+    paths: &Paths, state: PanelState, inventory: &Inventory, ast: &AstResult,
+    profile_hash: &str, request: ChangeRequest, backup: Option<&ApplyPlan>, orphaned: &[OrphanedBinding],
+) -> Result<ApplyPlan> {
+    if request.expected_revision != state.revision { return Err("界面状态已过期，请先刷新。".into()); }
+    if request.expected_layout_revision != state.layout_revision {
+        return Err("界面布局已过期，请先刷新。".into());
+    }
+    let metadata_only = matches!(&request.change,
+        Change::DeleteTemplate { .. } | Change::RestoreBackup { .. });
+    let (mut plan, profile) = start_plan(paths, state, (!metadata_only).then_some(profile_hash))?;
     match request.change {
         Change::SaveTemplate { id, name, kind, content } =>
             save_template(paths, inventory, orphaned, &mut plan, id, name, kind, content)?,
         Change::SaveConfig { id, name, content, template_id, merge_priority, priority_overrides, expected_hash } => {
             let entry = config(inventory, &id)?;
+            // 同一次判断同时决定是否复用原文、是否迁移路径和命令。
+            let original_name = Path::new(&entry.path).file_name().and_then(|file| file.to_str())
+                .and_then(|file| discovery::suffix(entry.kind, file));
+            let rename = original_name.zip(name.as_deref()).filter(|(old, new)| old != new);
             save_config(paths, &mut plan, entry, &content, template_id.as_deref(), merge_priority,
-                priority_overrides.as_deref(), &expected_hash)?;
-            rename_service::relocate(paths, &mut plan, ast, &profile, inventory, entry, name.as_deref())?;
+                priority_overrides.as_deref(), &expected_hash, rename.is_some())?;
+            if let Some((original_name, name)) = rename {
+                rename_service::relocate(paths, &mut plan, ast, &profile, inventory, entry, original_name, name)?;
+            }
         }
         Change::CreateAlias { kind, name, content, template_id, merge_priority, priority_overrides } =>
             create_alias(paths, ast, &profile, inventory, &mut plan, kind, &name,
@@ -394,7 +424,12 @@ pub fn prepare(
             let original = change.before.clone().ok_or("导入文件不存在。")?;
             validate(kind, &Text::decode(&files::unpack(&original)?, false)?.value)?;
             plan.files.push(FileChange { after: Some(original), ..change });
-            plan.after_state.imports.push(ImportedConfig { path: resolved.to_string_lossy().into(), kind });
+            plan.after_state.imports.push(ImportedConfig {
+                path: resolved.to_string_lossy().into(), kind,
+                // 手动登记不要求在 Windows 上自动发布命令。
+                windows: (paths.shell_profile == ShellProfile::Zsh)
+                    .then(|| WindowsRegistration { manual: true, aliases: Vec::new() }),
+            });
             plan.label = "手动导入已有配置（不自动绑定模板）".into();
         }
         Change::RestoreBackup { id } => {
@@ -404,11 +439,15 @@ pub fn prepare(
                 plan.notices.push("恢复将修改 .zshrc，旧版面板函数可能再次优先于 cli-auto，请核对差异。".into());
             }
         }
-        Change::ReorderTemplates { .. } | Change::ReorderConfigs { .. }
+        Change::SavePreferences { .. } | Change::ReorderTemplates { .. } | Change::ReorderConfigs { .. }
         | Change::ReorderConfigGroups { .. }
         | Change::SaveConfigGroup { .. } | Change::DeleteConfigGroup { .. }
         | Change::AssignConfigGroup { .. } => return Err("布局操作必须使用轻量保存入口。".into()),
     }
+    finish_plan(plan)
+}
+
+pub(crate) fn finish_plan(mut plan: ApplyPlan) -> Result<ApplyPlan> {
     plan.after_state = state::finish_layout(&plan.before_state, &plan.after_state)?;
     plan.notices.sort();
     plan.notices.dedup();

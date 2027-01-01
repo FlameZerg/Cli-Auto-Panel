@@ -199,9 +199,8 @@ pub(crate) fn verify_guard(guard: &FileGuard) -> Result<()> {
 fn apply(directory: &Path, operation: &str, change: &FileChange) -> Result<()> {
     files::verify(change)?;
     if change.before == change.after { return Ok(()); }
-    let bytes = change.after.as_deref().map(files::unpack).transpose()?;
-    files::replace_tracked(&change.path, bytes.as_deref(), change.before.as_deref(),
-        |file| record_claim(directory, operation, change, file))?;
+    // 只登记一次新建归属，文件占用时由发布步骤单独重试。
+    files::replace_tracked(change, |file| record_claim(directory, operation, change, file))?;
     if current_content(change)? != change.after {
         return Err(format!("落盘后校验失败：{}", change.path.display()));
     }
@@ -226,12 +225,13 @@ fn rollback(directory: &Path, store: &mut Store, plan: &ApplyPlan) -> Result<()>
         return Err("数据库含有未知新状态，停止回滚。".into());
     }
     for change in plan.files.iter().rev() {
-        let current = current_content(change)?;
-        if current == change.before { continue; }
-        if current != change.after { return Err("恢复过程中出现新的外部改动，停止覆盖。".into()); }
+        // 回滚也固定当前文件身份，等待占用解除期间若有替换则停止恢复。
+        let current = files::capture(&change.path, None)?;
+        if current.before == change.before { continue; }
+        if current.before != change.after { return Err("恢复过程中出现新的外部改动，停止覆盖。".into()); }
         ensure_created_by_plan(directory, &plan.id, change)?;
-        let bytes = change.before.as_deref().map(files::unpack).transpose()?;
-        files::replace(&change.path, bytes.as_deref(), change.after.as_deref())?;
+        let reverse = FileChange { after: change.before.clone(), ..current };
+        files::replace_tracked(&reverse, |_| Ok(()))?;
         if current_content(change)? != change.before {
             return Err("恢复后文件校验失败，保留恢复记录。".into());
         }

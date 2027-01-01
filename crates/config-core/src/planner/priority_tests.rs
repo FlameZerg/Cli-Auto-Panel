@@ -72,6 +72,66 @@ fn save(entry: &ConfigEntry, id: Option<&str>, content: &str) -> Value {
 }
 
 #[test]
+fn rename_preserves_shared_commands_and_raw_content_while_windows_files_are_busy() {
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let sandbox = Sandbox::new();
+    let mut engine = sandbox.open();
+    let template = apply(&mut engine, json!({
+        "type":"saveTemplate", "kind":"codex", "name":"测试", "content":"model = 'shared'"
+    }));
+    let id = &template.state.templates[0].id;
+    apply(&mut engine, json!({
+        "type":"createAlias", "kind":"codex", "name":"星见雅1", "content":"model = 'shared'",
+        "templateId":id, "mergePriority":"template"
+    }));
+    let source = engine.paths.codex_root.join("config.星见雅1.toml");
+    let target = engine.paths.codex_root.join("config.星见雅.toml");
+    let profile = |name: &str, path: &Path| {
+        let path = path.to_str().unwrap().replace('\'', "''");
+        format!("# 本机入口\r\nRegister-CodexCommand codex-{name} '{path}' # 主入口\r\n\
+            Register-CodexCommand codex-备用 '{path}'\r\nSet-Alias codex-taken Get-Date\r\n")
+    };
+    let original = profile("星见雅1", &source);
+    fs::write(&engine.paths.profile, &original).unwrap();
+    // 打开前已有本地编辑。仅改名须保留 BOM、换行和实际正文，即使绑定使用通用优先。
+    let raw = "\u{feff}model = 'local'\r\n";
+    fs::write(&source, raw).unwrap();
+    fs::write(&engine.paths.codex_base, "model = 'base'").unwrap();
+    let _base_lock = fs::OpenOptions::new().read(true).share_mode(0).open(&engine.paths.codex_base).unwrap();
+    let snapshot = engine.bootstrap().unwrap();
+    let entry = &snapshot.inventory.configs[0];
+    let mut request = save(entry, Some(id), "model = 'local'\n");
+    request["name"] = json!("TAKEN");
+    assert!(prepare(&mut engine, request.clone()).err().unwrap().contains("目标命令已经存在"));
+    request["name"] = json!("星见雅");
+    let preview = ready(&mut engine, request);
+    assert!(preview.notices.is_empty());
+    // 模拟 PowerShell 短暂读取 profile，允许校验但暂时禁止原子替换。
+    let reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&engine.paths.profile).unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        drop(reader);
+    });
+    let result = engine.commit(&preview.id);
+    release.join().unwrap();
+    let renamed = result.unwrap().snapshot.unwrap();
+    let next = &renamed.inventory.configs[0];
+    assert_eq!(next.aliases, ["codex-星见雅", "codex-备用"]);
+    assert_eq!(renamed.state.bindings[0].config_id, next.id);
+    assert_eq!(fs::read_to_string(&engine.paths.profile).unwrap(), profile("星见雅", &target));
+    assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+    assert!(!source.exists());
+    let restored = apply(&mut engine, json!({"type":"restoreBackup", "id":preview.id}));
+    assert_eq!(restored.state.bindings[0].config_id, entry.id);
+    assert_eq!(fs::read_to_string(&engine.paths.profile).unwrap(), original);
+    assert_eq!(fs::read_to_string(source).unwrap(), raw);
+    assert!(!target.exists());
+}
+
+#[test]
 fn preview_create_reopen_save_and_sync_use_the_same_sources() {
     let sandbox = Sandbox::new();
     let mut engine = sandbox.open();

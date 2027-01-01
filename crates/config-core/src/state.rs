@@ -1,4 +1,4 @@
-use crate::model::{ApplyPlan, ConfigGroup, PanelState, Result};
+use crate::model::{ApplyPlan, ConfigGroup, PanelPreferences, PanelState, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -8,6 +8,8 @@ pub(crate) struct LayoutState {
     pub config_order: Vec<String>,
     pub template_order: Vec<String>,
     pub config_groups: Vec<ConfigGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<PanelPreferences>,
 }
 
 pub(crate) fn layout(state: &PanelState) -> LayoutState {
@@ -16,6 +18,7 @@ pub(crate) fn layout(state: &PanelState) -> LayoutState {
         config_order: state.config_order.clone(),
         template_order: state.template_order.clone(),
         config_groups: state.config_groups.clone(),
+        preferences: state.preferences.clone(),
     }
 }
 
@@ -25,6 +28,7 @@ pub(crate) fn compose(state: &PanelState, layout: &LayoutState) -> PanelState {
         config_order: layout.config_order.clone(),
         template_order: layout.template_order.clone(),
         config_groups: layout.config_groups.clone(),
+        preferences: layout.preferences.clone(),
         ..state.clone()
     }
 }
@@ -35,7 +39,7 @@ pub(crate) fn business(state: &PanelState) -> PanelState {
     templates.sort_by(|a, b| a.id.cmp(&b.id));
     PanelState {
         templates, layout_revision: 0, config_order: Vec::new(),
-        config_groups: Vec::new(), template_order: Vec::new(), ..state.clone()
+        config_groups: Vec::new(), template_order: Vec::new(), preferences: None, ..state.clone()
     }
 }
 
@@ -76,7 +80,7 @@ pub(crate) fn legacy(state: &PanelState) -> PanelState {
     let mut templates = state.templates.clone();
     templates.sort_by_key(|template| state.template_order.iter()
         .position(|id| id == &template.id).unwrap_or(usize::MAX));
-    PanelState { templates, layout_revision: 0, template_order: Vec::new(), ..state.clone() }
+    PanelState { templates, layout_revision: 0, template_order: Vec::new(), preferences: None, ..state.clone() }
 }
 
 pub(crate) fn restore_layout(current: &PanelState, backup: &ApplyPlan) -> LayoutState {

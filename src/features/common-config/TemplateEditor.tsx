@@ -1,13 +1,39 @@
 import { useRef } from "react";
-import type { EditorView } from "@codemirror/view";
+import { EditorSelection } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { CodeEditor } from "../../components/CodeEditor";
 import { EditorActions } from "../../components/EditorActions";
 import type { OrphanedBinding, TemplateDraft } from "../../types";
 import { useI18n } from "../../theme";
 
-export function TemplateEditor({ draft, references, orphaned, disabled, onChange,
+// macOS WebView 聚焦时可能先滚回旧光标。按下时锁定位置，只有真实拖动才计算另一端。
+const macTemplateSelection = EditorView.mouseSelectionStyle.of((view, start) => {
+  if (start.button !== 0 || start.detail !== 1 || start.shiftKey || start.metaKey || start.altKey || start.ctrlKey) return null;
+  const origin = view.posAndSideAtCoords({ x: start.clientX, y: start.clientY }, false);
+  let anchor = origin.pos;
+  const scroller = view.scrollDOM;
+  const column = view.dom.closest<HTMLElement>(".editor-column");
+  const top = scroller.scrollTop;
+  const columnTop = column?.scrollTop;
+  return {
+    get(event) {
+      if (event === start) {
+        if (scroller.scrollTop !== top) scroller.scrollTop = top;
+        if (column && columnTop !== undefined && column.scrollTop !== columnTop) column.scrollTop = columnTop;
+        return EditorSelection.create([EditorSelection.cursor(anchor, origin.assoc)]);
+      }
+      const head = view.posAndSideAtCoords({ x: event.clientX, y: event.clientY }, false);
+      return EditorSelection.single(anchor, head.pos);
+    },
+    update(update) {
+      if (update.docChanged) anchor = update.changes.mapPos(anchor);
+    },
+  };
+});
+
+export function TemplateEditor({ draft, references, orphaned, disabled, macOS, onChange,
   onSave, onPreview, onDelete, onCopy, onRemoveOrphan }: {
-  draft: TemplateDraft; references: number; disabled: boolean;
+  draft: TemplateDraft; references: number; disabled: boolean; macOS: boolean;
   orphaned: OrphanedBinding[];
   onChange: (draft: TemplateDraft) => void;
   onSave: () => void; onDelete: () => void; onCopy: () => void;
@@ -23,6 +49,7 @@ export function TemplateEditor({ draft, references, orphaned, disabled, onChange
     <label>{t("通用配置名称")}<input value={draft.name} disabled={disabled} maxLength={120}
       onChange={(e) => onChange({ ...draft, name: e.target.value })} placeholder={t("为这组配置起一个名称")} /></label>
     <CodeEditor kind={draft.kind} value={draft.content}
+      extensions={macOS ? macTemplateSelection : undefined}
       onReady={(view) => { editor.current = view; }}
       readOnly={disabled} onChange={(content) => onChange({ ...draft, content })} />
     <EditorActions editor={editor} kind={draft.kind} draft={draft} disabled={disabled}

@@ -25,17 +25,23 @@ try {
         [string]$request.text, [ref]$tokens, [ref]$parseErrors)
     $aliases = [System.Collections.Generic.List[object]]::new()
     $unmanagedPaths = [System.Collections.Generic.List[string]]::new()
+    $unmanagedNames = [System.Collections.Generic.List[string]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $errors = @($parseErrors | ForEach-Object { "第 $($_.Extent.StartLineNumber) 行 PowerShell 语法错误。" })
     $nodes = $ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
         ($node -is [System.Management.Automation.Language.CommandAst] -and
-            $node.GetCommandName() -eq 'Register-CodexCommand')
+            $node.GetCommandName() -in @('Register-CodexCommand', 'Set-Alias', 'New-Alias'))
     }, $true)
     foreach ($node in $nodes) {
         if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
-            if ($node.Name -notmatch '^claude-') { continue }
+            if ($node.Name -notmatch '^claude-') {
+                # 迁入命令前检查面板外的同名函数，不执行 profile。
+                $functionName = $node.Name -replace '^(global|local|script|private):', ''
+                if ($functionName -match '^(codex|claude)-') { $unmanagedNames.Add($functionName) }
+                continue
+            }
             $statements = @($node.Body.EndBlock.Statements)
             $command = if ($statements.Count -eq 1 -and
                 $statements[0] -is [System.Management.Automation.Language.PipelineAst] -and
@@ -58,6 +64,30 @@ try {
                 start = $node.Extent.StartOffset; end = $node.Extent.EndOffset })
         } else {
             $elements = @($node.CommandElements)
+            if ($node.GetCommandName() -ne 'Register-CodexCommand') {
+                # 兼容 -Name 值、-Name:值和位置参数，跳过前置 -Scope 等参数的值。
+                $aliasName = $null
+                for ($i = 1; $i -lt $elements.Count; $i++) {
+                    $item = $elements[$i]
+                    if ($item -isnot [System.Management.Automation.Language.CommandParameterAst]) {
+                        if ($null -eq $aliasName) { $aliasName = $item }
+                        continue
+                    }
+                    if ($item.ParameterName -eq 'Name') {
+                        $aliasName = $item.Argument
+                        if ($null -eq $aliasName -and $i + 1 -lt $elements.Count) { $aliasName = $elements[$i + 1] }
+                        break
+                    }
+                    if ($null -eq $item.Argument -and $item.ParameterName -in @('Scope', 'Value', 'Option', 'Description')) {
+                        $i++
+                    }
+                }
+                if ($aliasName -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                    $aliasName.Value -match '^(codex|claude)-') {
+                    $unmanagedNames.Add($aliasName.Value)
+                }
+                continue
+            }
             $pipeline = $node.Parent
             $topLevel = $pipeline -is [System.Management.Automation.Language.PipelineAst] -and
                 $pipeline.PipelineElements.Count -eq 1 -and
@@ -85,6 +115,7 @@ try {
     }
     $panelStage = 'serialize_result'
     $result = @{ aliases = @($aliases.ToArray()); unmanagedPaths = @($unmanagedPaths.ToArray())
+        unmanagedNames = @($unmanagedNames.ToArray())
         warnings = @($warnings.ToArray()); errors = @($errors) }
     $panelWriter.WriteLine((ConvertTo-Json -InputObject $result -Depth 12 -Compress))
 } catch {

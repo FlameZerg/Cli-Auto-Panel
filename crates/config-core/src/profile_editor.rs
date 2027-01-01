@@ -70,6 +70,14 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+// 新建和原位改名共用同一种静态注册语法。
+fn registration(name: &str, path: &str, kind: Kind) -> String {
+    match kind {
+        Kind::Codex => format!("Register-CodexCommand {name} {}", quote(path)),
+        Kind::Claude => format!("function {name} {{ claude --settings {} @args }}", quote(path)),
+    }
+}
+
 pub fn append(text: &str, ast: &AstResult, aliases: &[(String, String, Kind)], shell: ShellProfile) -> Result<String> {
     editable(ast, text, shell)?;
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -82,11 +90,7 @@ pub fn append(text: &str, ast: &AstResult, aliases: &[(String, String, Kind)], s
         if ast.aliases.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
             return Err(format!("别名已存在，拒绝覆盖：{name}"));
         }
-        let line = match kind {
-            Kind::Codex => format!("Register-CodexCommand {name} {}", quote(path)),
-            Kind::Claude => format!("function {name} {{ claude --settings {} @args }}", quote(path)),
-        };
-        lines.push(line);
+        lines.push(registration(name, path, *kind));
     }
     let block = format!("{}{newline}", lines.join(newline));
     let begin_count = text.matches(BEGIN).count();
@@ -130,24 +134,30 @@ fn byte_offset(text: &str, offset: usize) -> Result<usize> {
     if units == offset { Ok(text.len()) } else { Err("profile 字符偏移不合法。".into()) }
 }
 
+// 由后向前替换原始 AST 范围，保留注册顺序、行尾注释和管理区域之外的文本。
+fn rewrite_aliases<'a>(text: &str, replacements: impl Iterator<Item = (&'a Alias, String)>) -> Result<String> {
+    let mut ranges: Vec<_> = replacements.map(|(alias, replacement)| {
+        Ok((byte_offset(text, alias.start)?, byte_offset(text, alias.end)?, replacement))
+    }).collect::<Result<_>>()?;
+    ranges.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut updated = text.to_owned();
+    let mut last_start = text.len();
+    for (start, end, replacement) in ranges {
+        if start >= end || end > last_start {
+            return Err("profile 注册范围无效或重叠，已停止修改。".into());
+        }
+        updated.replace_range(start..end, &replacement);
+        last_start = start;
+    }
+    Ok(updated)
+}
+
 pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias], shell: ShellProfile) -> Result<String> {
     if shell != ShellProfile::PowerShell {
         return Err("macOS 命令由 cli-auto 管理，请先预览迁移旧版面板别名。".into());
     }
     editable(ast, text, shell)?;
-    let mut ranges: Vec<(usize, usize)> = aliases.iter().map(|a| {
-        Ok((byte_offset(text, a.start)?, byte_offset(text, a.end)?))
-    }).collect::<Result<_>>()?;
-    ranges.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let mut updated = text.to_owned();
-    let mut last_start = text.len();
-    for (start, end) in ranges {
-        if start > end || end > last_start {
-            return Err("profile 注册范围重叠，已停止删除。".into());
-        }
-        updated.replace_range(start..end, "");
-        last_start = start;
-    }
+    let updated = rewrite_aliases(text, aliases.iter().map(|alias| (alias, String::new())))?;
     let after = ensure_valid(&updated, shell)?;
     // 语法错误标记不阻断（原始文本可能本就带错误行，删除后仍保留），仅在
     // 解析成功时才校验“删掉的别名确实从顶层消失了”。
@@ -158,31 +168,50 @@ pub fn remove(text: &str, ast: &AstResult, aliases: &[Alias], shell: ShellProfil
     Ok(updated)
 }
 
-// 复用已校验的静态注册生成逻辑，所有共享入口只替换后缀并保留启动器类型。
+// 共享配置仅改动文件名派生的命令，其他入口保留各自的名称并同步指向新文件。
 pub fn relocate(
-    text: &str, ast: &AstResult, aliases: &[Alias], name: &str, target: &str, shell: ShellProfile,
+    text: &str, ast: &AstResult, aliases: &[Alias], original_name: &str, name: &str, target: &str, shell: ShellProfile,
 ) -> Result<String> {
     if aliases.is_empty() { return Ok(text.into()); }
-    let mut names = std::collections::HashSet::new();
-    let registrations = aliases.iter().map(|alias| {
-        let (prefix, _) = alias.name.split_once('-').ok_or("命令名称缺少受支持的启动器前缀。")?;
+    if shell != ShellProfile::PowerShell {
+        return Err("macOS 命令由 cli-auto 管理，请先预览迁移旧版面板别名。".into());
+    }
+    let mut names: std::collections::HashSet<_> = ast.aliases.iter()
+        .filter(|other| !aliases.iter().any(|alias| alias.start == other.start))
+        .map(|other| &other.name).chain(&ast.unmanaged_names).map(|name| name.to_lowercase()).collect();
+    let mut registrations = Vec::new();
+    for alias in aliases {
+        let (prefix, suffix) = alias.name.split_once('-').ok_or("命令名称缺少受支持的启动器前缀。")?;
         match (alias.kind, prefix.to_ascii_lowercase().as_str()) {
             (Kind::Codex, "codex") | (Kind::Claude, "claude") => {}
             _ => return Err("命令启动器与配置类型不匹配，已停止重命名。".into()),
         }
-        let command = format!("{prefix}-{name}");
+        let command = if aliases.len() == 1 || suffix.to_lowercase() == original_name.to_lowercase() {
+            format!("{prefix}-{name}")
+        } else {
+            alias.name.clone()
+        };
         if !names.insert(command.to_lowercase()) {
-            return Err(format!("多个共享入口重命名后会产生重复命令：{command}"));
-        }
-        if ast.aliases.iter().any(|other| other.name.eq_ignore_ascii_case(&command)
-            && !aliases.iter().any(|original| original.name == other.name)) {
             return Err(format!("目标命令已经存在，拒绝覆盖：{command}"));
         }
-        Ok((command, target.to_owned(), alias.kind))
-    }).collect::<Result<Vec<_>>>()?;
-    let removed = remove(text, ast, aliases, shell)?;
-    let remaining = parse(&removed, shell)?;
-    append(&removed, &remaining, &registrations, shell)
+        registrations.push((alias, command));
+    }
+    let updated = rewrite_aliases(text, registrations.iter().map(|(alias, command)| {
+        (*alias, registration(command, target, alias.kind))
+    }))?;
+    // 只解析一次最终文本，逐条校验改名入口和其余注册，避免中间态解析误判。
+    let after = ensure_valid(&updated, shell)?;
+    let expected = ast.aliases.iter().map(|original| {
+        match registrations.iter().find(|(alias, _)| alias.start == original.start) {
+            Some((_, command)) => (command.as_str(), target, original.kind),
+            None => (original.name.as_str(), original.path.as_str(), original.kind),
+        }
+    });
+    let actual = after.aliases.iter().map(|alias| (alias.name.as_str(), alias.path.as_str(), alias.kind));
+    if after.errors.len() > ast.errors.len() || !actual.eq(expected) {
+        return Err("重命名后的 profile 注册与预期不一致，已停止写入。".into());
+    }
+    Ok(updated)
 }
 
 // 写入前的自检：语法错误沿用“标记不阻断”策略——只要本次编辑没有引入新错误即可落盘。

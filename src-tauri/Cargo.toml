@@ -9,9 +9,15 @@ tauri-build = { version = "2.4", features = [] }
 
 [dependencies]
 tauri = { version = "2.8", features = [] }
+tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "=2.5.0"
 config-core = { path = "../crates/config-core" }
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+# 仅在首次显示期间控制主窗口的桌面合成和过渡动画。
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dwm"] }
 
 [profile.release]
 codegen-units = 1

@@ -1,5 +1,6 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { translator, type Language } from "./locales";
+import type { PanelPreferences } from "./types";
 
 export const palettes = ["jade", "ocean", "violet", "rose", "amber", "slate", "coral", "cyan"] as const;
 export type Palette = typeof palettes[number];
@@ -29,6 +30,17 @@ function usePreferencesState() {
   const [zoom, setZoom] = useState(() => clampZoom(Number(read("zoom") ?? 1)));
   const [autoSortConfigs, setAutoSortConfigs] = useState(() => read("auto-sort-configs") === "true");
   const [storageError, setStorageError] = useState(false);
+  const snapshot = useMemo<PanelPreferences>(() => ({
+    theme, palette, language, zoomPercent: Math.round(zoom * 100), autoSortConfigs,
+  }), [theme, palette, language, zoom, autoSortConfigs]);
+  // 只根据已提交的快照切换偏好。旧数据库继续使用 localStorage 的初值。
+  const applyPreferences = useCallback((next: PanelPreferences) => {
+    setTheme(next.theme);
+    setPalette(next.palette);
+    setLanguage(next.language);
+    setZoom(next.zoomPercent / 100);
+    setAutoSortConfigs(next.autoSortConfigs);
+  }, []);
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.palette = palette;
@@ -56,7 +68,7 @@ function usePreferencesState() {
   }, []);
   const t = useMemo(() => translator(language), [language]);
   return { theme, palette, setPalette, language, setLanguage, zoom, setZoom, storageError, t,
-    autoSortConfigs, setAutoSortConfigs,
+    autoSortConfigs, setAutoSortConfigs, snapshot, applyPreferences,
     toggle: () => setTheme((current) => current === "dark" ? "light" : "dark") };
 }
 

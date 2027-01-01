@@ -1,3 +1,4 @@
+mod alias_registry;
 mod alias_service;
 mod binding_recovery;
 mod compatibility;
@@ -20,6 +21,7 @@ mod rename_service;
 mod repository;
 mod state;
 mod storage_schema;
+mod transfer;
 mod zsh_profile;
 
 use model::*;
@@ -31,13 +33,19 @@ struct ReadTarget {
     error: Option<String>,
 }
 
+// 迁入预览在提交前还需重新核对目标目录中出现的大小写和 Unicode 冲突。
+struct StagedPlan {
+    plan: ApplyPlan,
+    importing: bool,
+}
+
 pub struct Engine {
     paths: Paths,
     store: repository::Store,
     ast_cache: Option<(String, AstResult)>,
     historical_paths: Option<(u64, Vec<String>)>,
     read_targets: HashMap<String, ReadTarget>,
-    preview: Option<ApplyPlan>,
+    preview: Option<StagedPlan>,
 }
 
 // 配置目录遵循各 CLI 的环境变量，未设置时使用当前用户默认目录。
@@ -144,6 +152,22 @@ impl Engine {
         Ok(snapshot)
     }
 
+    fn register_aliases(&mut self) -> Result<()> {
+        let (hash, ast) = self.ast()?;
+        alias_registry::refresh(&self.paths, &hash, &ast)
+    }
+
+    // 用户显式刷新或完成恢复时，按最终磁盘状态重试。普通启动只读清单。
+    pub fn refresh(&mut self) -> Result<Bootstrap> {
+        let mut snapshot = self.bootstrap()?;
+        if self.paths.shell_profile == ShellProfile::Zsh && !snapshot.pending_recovery {
+            if let Err(error) = self.register_aliases() {
+                snapshot.inventory.warnings.push(InventoryWarning::new(format!("命令注册未完成。{error}")));
+            }
+        }
+        Ok(snapshot)
+    }
+
     pub fn read_config(&self, id: &str) -> Result<Document> {
         // 清单只缓存受管身份；每次打开重读目标正文和哈希，写入前仍独立重扫校验。
         let entry = self.read_targets.get(id).ok_or("文件不在受管清单中，请刷新清单。")?;
@@ -227,25 +251,39 @@ impl Engine {
         let mut plan = planner::prepare(&self.paths, state, &inventory, &ast, &profile_hash, request,
             backup.as_ref(), &orphaned)?;
         if let Some(warning) = history_warning { plan.notices.push(warning); }
+        self.stage(plan, backup.as_ref(), None)
+    }
+
+    // 整包导入复用普通变更的路径校验、无变化判断与唯一可提交预览。
+    fn stage(&mut self, plan: ApplyPlan, backup: Option<&ApplyPlan>, transfer: Option<ImportSummary>) -> Result<Preparation> {
+        let importing = transfer.is_some();
+        if importing { transfer::check_names(&self.paths, &plan)?; }
         if planner::unchanged(&plan)? {
             return Ok(Preparation::Unchanged { notices: plan.notices });
         }
         self.validate_plan_paths(&plan, false)?;
-        if let Some(backup) = backup.as_ref().filter(|backup| backup.format_version == 2) {
-            for change in backup.files.iter().filter(|change| change.before.is_none() && change.after.is_some()) {
-                let expected = self.store.created_identity(&backup.id, &change.path)?;
-                let captured = plan.files.iter().find(|file| file.path == change.path)
-                    .and_then(|file| file.before_identity.as_ref());
-                // 与实际准备删除的快照身份比较，避免校验与捕获之间接管同内容的新文件。
-                if captured != Some(&expected) {
+        if importing { history_store::encode(&plan)?; }
+        // 反向计划中的删除项正是原操作新建的文件。用捕获到的身份逐一核对，禁止误删同内容的替换文件。
+        if let Some(backup) = backup.filter(|b| b.format_version == 2 && plan.files.iter().any(|f| f.after.is_none())) {
+            let identities = self.store.created_identities(&backup.id)?;
+            for change in plan.files.iter().filter(|file| file.after.is_none()) {
+                let expected = identities.get(&change.path).ok_or("新文件归属凭据缺失，禁止自动删除。")?;
+                if change.before_identity.as_ref() != Some(expected) {
                     return Err("新建文件已被替换，禁止通过撤销删除不属于本次操作的文件。".into());
                 }
             }
         }
         // 差异生成失败时不保留可提交计划，避免失败请求遗留有效写入入口。
-        let preview = self.preview(&plan)?;
-        self.preview = Some(plan);
+        let preview = self.preview(&plan, transfer)?;
+        self.preview = Some(StagedPlan { plan, importing });
         Ok(Preparation::Ready(preview))
+    }
+
+    // 按编号释放已取消的预览，迟到的取消请求不能清掉下一份计划。
+    pub fn discard_preview(&mut self, id: &str) {
+        if self.preview.as_ref().is_some_and(|staged| staged.plan.id == id) {
+            self.preview = None;
+        }
     }
 
     pub fn update_layout(&mut self, request: ChangeRequest) -> Result<LayoutOutcome> {
@@ -273,11 +311,12 @@ impl Engine {
         };
         Ok(LayoutOutcome {
             layout_revision: next.layout_revision, config_order: next.config_order,
+            preferences: next.preferences,
             template_order: next.template_order, config_groups: next.config_groups, history, history_error,
         })
     }
 
-    fn preview(&self, plan: &ApplyPlan) -> Result<Preview> {
+    fn preview(&self, plan: &ApplyPlan, transfer: Option<ImportSummary>) -> Result<Preview> {
         let mut files = Vec::new();
         for change in &plan.files {
             if change.before == change.after { continue; }
@@ -293,25 +332,32 @@ impl Engine {
                 before, after,
             });
         }
+        // 按 ID 配对，剩余的旧模板是删除项，按原顺序展示被移除的内容。
+        let mut previous: HashMap<_, _> = plan.before_state.templates.iter().map(|t| (&t.id, t)).collect();
+        let mut changes = Vec::new();
         for next in &plan.after_state.templates {
-            let old = plan.before_state.templates.iter().find(|t| t.id == next.id);
+            let old = previous.remove(&next.id);
             if old.is_some_and(|t| t.content == next.content && t.name == next.name) { continue; }
-            files.push(PreviewFile {
-                path: format!("通用配置库 / {}", next.name), action: "元数据".into(),
-                before: old.map(|t| t.content.clone()).unwrap_or_default(),
-                after: next.content.clone(),
-            });
+            changes.push((next, "元数据", old.map_or("", |t| t.content.as_str()), next.content.as_str()));
         }
-        // 模板删除及撤销新建模板也需要展示被移除的内容，不能显示为空差异。
         for old in &plan.before_state.templates {
-            if plan.after_state.templates.iter().any(|t| t.id == old.id) { continue; }
+            if previous.contains_key(&old.id) {
+                changes.push((old, "删除模板", old.content.as_str(), ""));
+            }
+        }
+        // 导入和整包撤销都可能包含跨产品同名模板，单模板编辑仍按原路径定位草稿。
+        let show_product = transfer.is_some() || changes.len() > 1;
+        for (template, action, before, after) in changes {
+            let product = if show_product {
+                match template.kind { Kind::Codex => "Codex / ", Kind::Claude => "Claude / " }
+            } else { "" };
             files.push(PreviewFile {
-                path: format!("通用配置库 / {}", old.name), action: "删除模板".into(),
-                before: old.content.clone(), after: String::new(),
+                path: format!("通用配置库 / {product}{}", template.name), action: action.into(),
+                before: before.into(), after: after.into(),
             });
         }
         let priority_changes = merge_policy::priority_changes(plan);
-        Ok(Preview { id: plan.id.clone(), label: plan.label.clone(), files, priority_changes, notices: plan.notices.clone() })
+        Ok(Preview { id: plan.id.clone(), label: plan.label.clone(), files, priority_changes, transfer, notices: plan.notices.clone() })
     }
 
     fn preview_text(&self, encoded: &str, path: &Path) -> Result<String> {
@@ -367,27 +413,35 @@ impl Engine {
 
     pub fn commit(&mut self, id: &str) -> Result<CommitOutcome> {
         uuid::Uuid::parse_str(id).map_err(|_| "操作编号无效。")?;
-        if !self.preview.as_ref().is_some_and(|plan| plan.id == id) {
-            // 响应丢失后的同编号重试只返回提交凭据，不重复改写配置或增加版本。
+        if !self.preview.as_ref().is_some_and(|staged| staged.plan.id == id) {
+            // 响应丢失后复用提交凭据，允许重试幂等的命令注册。
             if self.store.current_operation(id)? {
                 let saved = self.store.backup(&self.paths.data, id)?;
                 if !self.store.committed(&saved, None)? { return Err("提交凭据不完整，禁止重复操作。".into()); }
                 let warnings = if journal::pending(&self.paths.data)? {
                     vec!["操作已提交，仍有恢复日志待清理，请使用恢复入口。".into()]
                 } else { Vec::new() };
-                return Ok(self.commit_outcome(id, warnings));
+                return Ok(self.commit_outcome(&saved, warnings));
             }
             return Err("没有对应的可提交计划；请刷新确认真实状态，勿重复执行未知结果的操作。".into());
         }
-        let plan = self.preview.take().ok_or("操作计划已失效。")?;
+        let StagedPlan { plan, importing } = self.preview.take().ok_or("操作计划已失效。")?;
         self.validate_plan_paths(&plan, false)?;
+        if importing { transfer::check_names(&self.paths, &plan)?; }
         self.read_targets.clear();
         let warning = journal::commit(&self.paths.data, &mut self.store, &plan)?;
         self.ast_cache = None;
-        Ok(self.commit_outcome(id, warning.into_iter().collect()))
+        Ok(self.commit_outcome(&plan, warning.into_iter().collect()))
     }
 
-    fn commit_outcome(&mut self, id: &str, warnings: Vec<String>) -> CommitOutcome {
+    fn commit_outcome(&mut self, plan: &ApplyPlan, mut warnings: Vec<String>) -> CommitOutcome {
+        let id = &plan.id;
+        // 提交凭据落盘且恢复日志清理完成后才发布入口。注册故障不能触发源文件回滚。
+        if self.paths.shell_profile == ShellProfile::Zsh && warnings.is_empty() && alias_registry::affected(plan) {
+            if let Err(error) = self.register_aliases() {
+                warnings.push(format!("配置已保存，命令注册未完成。{error} 请处理后点击「刷新清单」重试。"));
+            }
+        }
         // 提交成功与刷新成功分开表达，刷新错误不再伪装成保存失败。
         match self.bootstrap() {
             Ok(snapshot) => CommitOutcome { id: id.into(), snapshot: Some(snapshot), warnings, refresh_error: None },
@@ -398,14 +452,16 @@ impl Engine {
     pub fn recover(&mut self) -> Result<Bootstrap> {
         self.preview = None;
         self.read_targets.clear();
+        let mut refresh_aliases = false;
         if journal::pending(&self.paths.data)? {
             let (plan, manifest) = journal::pending_plan(&self.paths.data)?;
             self.validate_plan_paths(&plan, true)?;
             journal::recover(&self.paths.data, &mut self.store, &plan, &manifest)?;
+            refresh_aliases = alias_registry::affected(&plan);
         }
         self.store.migrate_if_ready(&self.paths.data)?;
         self.ast_cache = None;
         self.historical_paths = None;
-        self.bootstrap()
+        if refresh_aliases { self.refresh() } else { self.bootstrap() }
     }
 }

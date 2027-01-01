@@ -1,6 +1,6 @@
 use crate::{
     config_groups, discovery, files::{self, Text},
-    model::{Alias, ApplyPlan, AstResult, ConfigEntry, ImportedConfig, Inventory, Kind, Paths, Result, ShellProfile},
+    model::{Alias, ApplyPlan, AstResult, ConfigEntry, ImportedConfig, Inventory, Kind, Paths, Result, ShellProfile, WindowsRegistration},
     profile_editor,
 };
 use std::path::Path;
@@ -21,13 +21,19 @@ pub(crate) fn validate_source_name(paths: &Paths, ast: &AstResult, kind: Kind, n
     if name.eq_ignore_ascii_case("auto") {
         return Err("auto 名称属于现有启动器管理入口，不能覆盖。".into());
     }
-    if paths.shell_profile != ShellProfile::Zsh { return Ok(()); }
-    let command = discovery::cli_auto_command(kind, name)
-        .ok_or("cli-auto 要求点和短横线分隔非空名称段，且不能使用保留名称或备份后缀。")?;
+    if paths.shell_profile == ShellProfile::Zsh && zsh_source_command(ast, kind, name)?.is_none() {
+        return Err("cli-auto 要求点和短横线分隔非空名称段，且不能使用保留名称或备份后缀。".into());
+    }
+    Ok(())
+}
+
+// 手动登记的文件可以没有启动器命令，已被其他入口占用的命令则始终拒绝。
+pub(crate) fn zsh_source_command(ast: &AstResult, kind: Kind, name: &str) -> Result<Option<String>> {
+    let Some(command) = discovery::cli_auto_command(kind, name) else { return Ok(None) };
     if ast.unmanaged_names.contains(&command) || ast.aliases.iter().any(|alias| alias.name == command) {
         return Err(format!("zsh 中已有同名命令，cli-auto 无法注册：{command}"));
     }
-    Ok(())
+    Ok(Some(command))
 }
 
 // 旧函数是部分配置唯一的清单来源。移除前在同一事务中将其转成文件记录。
@@ -40,10 +46,14 @@ pub(crate) fn migrate_zsh_aliases(
     let updated = crate::zsh_profile::without_legacy_aliases(profile)?;
     for entry in inventory.configs.iter().filter(|entry| !entry.aliases.is_empty()) {
         let imported = plan.after_state.imports.iter()
-            .any(|item| item.kind == entry.kind && matches_path(entry, Path::new(&item.path)));
-        if !imported {
-            plan.after_state.imports.push(ImportedConfig { path: entry.path.clone(), kind: entry.kind });
-        }
+            .position(|item| item.kind == entry.kind && matches_path(&entry.id, Path::new(&item.path)));
+        // 旧命令可能与文件名不同，先保留这些入口以便后续跨平台导出。
+        let manual = imported.is_some();
+        let windows = (manual || entry.aliases != entry.cli_auto_command.as_slice())
+            .then(|| WindowsRegistration { manual, aliases: entry.aliases.clone() });
+        let record = ImportedConfig { path: entry.path.clone(), kind: entry.kind, windows };
+        if let Some(index) = imported { plan.after_state.imports[index] = record; }
+        else { plan.after_state.imports.push(record); }
         if entry.error.is_some() || entry.cli_auto_command.is_none() {
             plan.notices.push(format!("请确认配置源可读、内容非空且文件名符合 cli-auto 规则后再注册命令：{}", entry.path));
         }
@@ -68,9 +78,9 @@ pub fn create(
     if primary.before.is_some() {
         return Err("目标配置文件已经存在，不能通过新建入口覆盖。".into());
     }
-    // macOS 以文件记录维持清单和绑定，cli-auto 会在刷新时从根目录发现源文件。
+    // macOS 以文件记录维持清单和绑定，事务提交后由 cli-auto 发布命令。
     if paths.shell_profile == ShellProfile::Zsh {
-        plan.after_state.imports.push(ImportedConfig { path: path.to_string_lossy().into(), kind });
+        plan.after_state.imports.push(ImportedConfig { path: path.to_string_lossy().into(), kind, windows: None });
         plan.files.push(primary);
         return Ok(path);
     }
@@ -84,13 +94,18 @@ pub fn create(
     Ok(path)
 }
 
-fn matches_path(entry: &ConfigEntry, path: &Path) -> bool {
-    discovery::key(path) == entry.id || discovery::normalized(path)
-        .is_ok_and(|resolved| discovery::key(&resolved) == entry.id)
+fn matches_path(id: &str, path: &Path) -> bool {
+    discovery::key(path) == id || discovery::normalized(path)
+        .is_ok_and(|resolved| discovery::key(&resolved) == id)
+}
+
+// 迁入新文件时也要检查面板外预先指向目标路径的命令。
+pub(crate) fn has_unmanaged_reference(ast: &AstResult, id: &str) -> bool {
+    ast.unmanaged_paths.iter().any(|path| matches_path(id, Path::new(path)))
 }
 
 pub(crate) fn ensure_unmanaged_paths_clear(ast: &AstResult, entry: &ConfigEntry) -> Result<()> {
-    if ast.unmanaged_paths.iter().any(|path| matches_path(entry, Path::new(path))) {
+    if has_unmanaged_reference(ast, &entry.id) {
         return Err(format!("{} 仍有面板外的 shell profile 引用，请先处理该引用。", entry.path));
     }
     Ok(())
@@ -99,7 +114,7 @@ pub(crate) fn ensure_unmanaged_paths_clear(ast: &AstResult, entry: &ConfigEntry)
 // 依据本轮清单识别入口，其他条目的无效路径不会中断当前操作。
 pub(crate) fn references(ast: &AstResult, entry: &ConfigEntry) -> Vec<Alias> {
     ast.aliases.iter().filter(|alias| entry.aliases.contains(&alias.name)
-        && matches_path(entry, Path::new(&alias.path))).cloned().collect()
+        && matches_path(&entry.id, Path::new(&alias.path))).cloned().collect()
 }
 
 pub fn delete_config(
@@ -138,7 +153,7 @@ pub(crate) fn forget_config(
     }
     // 移除管理记录无需读写源文件，缺失文件或无效导入路径也可清理。
     plan.after_state.bindings.retain(|b| b.config_id != entry.id);
-    plan.after_state.imports.retain(|i| !matches_path(entry, Path::new(&i.path)));
+    plan.after_state.imports.retain(|i| !matches_path(&entry.id, Path::new(&i.path)));
     // 真实删除时同步清理组成员；只移除别名入口时仍保留文件的分组关系。
     plan.after_state.config_groups = config_groups::rekey(&plan.after_state, &entry.id, None);
     plan.after_state.config_order = plan.after_state.config_order.iter()
@@ -158,7 +173,9 @@ pub fn remove_alias(
     plan_profile(paths, plan, &updated)?;
     if entry.aliases.len() == 1 && entry.hash.is_some() {
         if !plan.after_state.imports.iter().any(|i| i.path == entry.path) {
-            plan.after_state.imports.push(ImportedConfig { path: entry.path.clone(), kind: entry.kind });
+            plan.after_state.imports.push(ImportedConfig {
+                path: entry.path.clone(), kind: entry.kind, windows: None,
+            });
         }
     } else if entry.aliases.len() == 1 && entry.hash.is_none() {
         plan.after_state.bindings.retain(|b| b.config_id != entry.id);
@@ -217,6 +234,46 @@ mod tests {
     fn apply(engine: &mut Engine, change: Value) -> Bootstrap {
         let preview = prepare(engine, change);
         engine.commit(&preview.id).unwrap().snapshot.unwrap()
+    }
+
+    #[test]
+    fn zsh_registration_failure_preserves_commit_and_can_be_retried() {
+        let sandbox = Sandbox::new();
+        let mut engine = sandbox.open();
+        let preview = prepare(&mut engine, json!({
+            "type":"createAlias", "kind":"claude", "name":"work", "content":"{}",
+        }));
+        let first = engine.commit(&preview.id).unwrap();
+        assert!(first.warnings.iter().any(|warning| warning.contains("配置已保存") && warning.contains("install-macos")));
+        assert_eq!(fs::read_to_string(engine.paths.claude_root.join("settings.work.json")).unwrap(), "{}");
+        let saved = first.snapshot.unwrap();
+        assert!(!saved.pending_recovery);
+        assert_eq!(saved.inventory.configs[0].cli_auto_command.as_deref(), Some("claude-work"));
+        let retry = engine.commit(&preview.id).unwrap();
+        assert_eq!(retry.snapshot.unwrap().state.revision, saved.state.revision);
+        assert_eq!(retry.warnings, first.warnings);
+        assert!(engine.bootstrap().unwrap().inventory.warnings.is_empty());
+        assert!(engine.refresh().unwrap().inventory.warnings.iter().any(|w| w.message.contains("命令注册")));
+        assert!(!engine.paths.profile.exists());
+    }
+
+    #[test]
+    fn zsh_import_and_body_edits_register_but_metadata_does_not() {
+        let sandbox = Sandbox::new();
+        let mut engine = sandbox.open();
+        let path = engine.paths.claude_root.join("settings.work.json");
+        fs::write(&path, "{}").unwrap();
+        let import = prepare(&mut engine, json!({"type":"importConfig", "kind":"claude", "path":path}));
+        let imported = engine.commit(&import.id).unwrap();
+        assert!(imported.warnings.iter().any(|w| w.contains("命令注册")));
+        let config = &imported.snapshot.unwrap().inventory.configs[0];
+        let save = prepare(&mut engine, json!({
+            "type":"saveConfig", "id":config.id, "content":"{\"model\":\"work\"}", "expectedHash":config.hash,
+        }));
+        assert!(engine.commit(&save.id).unwrap().warnings.iter().any(|w| w.contains("命令注册")));
+        let forget = prepare(&mut engine, json!({"type":"forgetConfig", "id":config.id}));
+        assert!(engine.commit(&forget.id).unwrap().warnings.is_empty());
+        assert!(path.exists());
     }
 
     #[test]
